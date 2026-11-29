@@ -159,7 +159,7 @@ class Solenoid:
                 break
         if not buf:
             return None
-        raw = buf.decode("ascii", "replace").strip()
+        raw = buf.decode("utf-8", "replace").strip()
         if not raw:
             return None
         parts = raw.split()

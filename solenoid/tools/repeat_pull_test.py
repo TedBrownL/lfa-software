@@ -30,7 +30,7 @@ def readline(s, timeout=1.0):
     dl = time.perf_counter() + timeout
     while time.perf_counter() < dl:
         try:
-            ln = s.readline().decode("ascii", "replace").strip()
+            ln = s.readline().decode("utf-8", "replace").strip()
         except Exception as exc:
             return f"__EXC__ {type(exc).__name__}: {str(exc)[:80]}"
         if ln:

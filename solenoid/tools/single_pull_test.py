@@ -33,7 +33,7 @@ def open_port(tag: str):
 def readline(s, timeout=1.5):
     dl = time.perf_counter() + timeout
     while time.perf_counter() < dl:
-        ln = s.readline().decode("ascii", "replace").strip()
+        ln = s.readline().decode("utf-8", "replace").strip()
         if ln:
             return ln
     return ""
