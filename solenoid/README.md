@@ -117,3 +117,60 @@ $PY tools/test_demo_sim.py     # 24/24 通过
 
 模拟器 `firmware_sim.FakeSerial` 复刻了 `.ino` 的状态机与协议，
 把这个类赋给 `serial.Serial` 就能让 demo 走完全相同的代码路径。
+
+## 通信看门狗（`watchdog.py`）
+
+**它防不住端口失效** —— 尖峰击穿 CH340 只需几微秒，任何用户态代码都来不及
+介入。它解决的是失效之后的事：早发现、不丢数据、可追溯。
+
+```python
+from watchdog import SerialWatchdog
+
+wd = SerialWatchdog(port="COM9", on_event=lambda e: print(e.describe()))
+wd.start()
+
+# 业务命令必须包在 transaction 里，否则会和探活抢回包
+with wd.transaction() as ser:
+    ser.write(b"PULL 100\n")
+
+if not wd.healthy:
+    print("端口已失效：", wd.last_error, "错误码", wd._last_error_code)
+wd.dump_state("data/watchdog.json")
+wd.stop()
+```
+
+### 为什么必须有 `transaction()`
+
+看门狗每 150 ms 发一次 `PING`。如果业务层同时在同一条串口上等 `DONE`，
+两边的 `readline` 会互相抢对方的回包 —— 看门狗可能把业务的 `DONE` 读走，
+业务也可能把 `PONG` 当成回复。这不是概率问题，实测必然发生：
+不带 `transaction()` 跑 20 次动作，看门狗立即误报失效并重连，
+业务层读到 `句柄无效`。
+
+`transaction()` 置一个 `busy` 标志，巡检循环看到就让路，做完清除。
+
+### 能做什么 / 不能做什么
+
+| 能做 | 不能做 |
+|---|---|
+| 端口一死立刻报警（不用等下次下命令） | 阻止端口失效 |
+| 失效时刻、错误码落盘审计 | 修复已失效的句柄 |
+| 自动重连，记录中断时长 | 保证重连一定成功 |
+| 业务层拿到 `None` 而不是坏句柄 | 替代续流二极管 |
+
+### 验证
+
+```bash
+$PY tools/test_watchdog.py            # 26 项，假串口，覆盖写/读/打开失败三种形态
+$PY tools/watchdog_real_test.py COM9 20   # 真机 20 s，确认不误报
+$PY tools/watchdog_busy_test.py COM9 20   # 真机并行，确认不干扰业务
+```
+
+实测：真机 20 s 探活 94 次零误报；并行 20 次 PULL 全成功、读到对方回包 0 次。
+
+### 关于 `pnputil` 软复位
+
+`tools/soft_reset_test.py` 验证过：`pnputil /restart-device` **需要管理员权限**，
+且返回码为 0 但输出"拒绝访问"。所以不能只看返回码。
+"端口已 error 31 时能否救回来"尚未验证，故看门狗里**没有**自动调用它。
+等真机确认有效后再接上，避免依赖没证据的手段。
