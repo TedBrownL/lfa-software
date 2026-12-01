@@ -23,10 +23,61 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication
 
     from lfa.main_window import MainWindow
+    from lfa.trigger import FireResult
 
     app = QApplication.instance() or QApplication(sys.argv)
     win = MainWindow()
     win.show()
+    app.processEvents()
+
+    # 「开始实验」现在要求激光触发链路就绪。这里是测温侧的校正检查，
+    # **不能真的对激光开火**，所以塞一个桩：报告已连接，开火时只回一个
+    # 合成的 FireResult（零点取当前单调时钟），不碰任何硬件。
+    class StubTrigger:
+        state = "ready"
+        port = "STUB"
+        firmware = "stub"
+        busy = False
+        fire_pending = False
+        result_seq = 0
+        last_result = FireResult()
+
+        def open_async(self, port):
+            return False
+
+        def close(self):
+            pass
+
+        def snapshot(self):
+            return {"state": "ready", "message": "桩链路", "port": "STUB",
+                    "firmware": "stub", "rtt_ms": 0.0, "offset_ms": 0.0,
+                    "uncertainty_ms": 0.05, "busy": False, "busy_kind": "",
+                    "result_seq": self.result_seq}
+
+        def fire_async(self, on_ms, n_pulses=1, off_ms=0):
+            self.last_result = FireResult(
+                ok=True, zero_perf_ns=time.perf_counter_ns(), on_ms=on_ms,
+                off_ms=off_ms, n_pulses=n_pulses, uncertainty_ms=0.05,
+                done_count=n_pulses, done_ok=True, offset_ms=0.0)
+            self.result_seq += 1
+            return True
+
+        def submit_retract(self):
+            pass
+
+    win.trig = StubTrigger()
+
+    # 无头/无人值守：模态框会永久阻塞，统一改成"静默返回"
+    import lfa.main_window as mw
+
+    mw.QMessageBox.warning = staticmethod(lambda *a, **k: mw.QMessageBox.Ok)
+    mw.QMessageBox.critical = staticmethod(lambda *a, **k: mw.QMessageBox.Ok)
+    mw.QMessageBox.information = staticmethod(lambda *a, **k: mw.QMessageBox.Ok)
+    mw.QMessageBox.question = staticmethod(lambda *a, **k: mw.QMessageBox.Yes)
+
+    # 上一轮测试可能把设备平均时间改成 100 ms（那是写设备成功的证明），
+    # 这里先恢复成 LFA 推荐值，否则 [4] 的告警对话会把流程打断。
+    win._write_device_settings(avg_ms=1, hold=0)
     app.processEvents()
 
     print("[1] 启动后自动读取设备设置（不应阻塞窗口显示）")
@@ -59,9 +110,13 @@ def main() -> int:
 
     print("[4] 采集中禁止修改设备设置")
     win._start_experiment()
-    app.processEvents()
-    time.sleep(0.3)
-    app.processEvents()
+    # 实验会先预采集 600 ms 基线再开火；进入 running 才算真正在采集
+    deadline = time.perf_counter() + 15
+    while time.perf_counter() < deadline and win._exp_phase != "running":
+        app.processEvents()
+        time.sleep(0.01)
+    check(win._exp_phase == "running", "实验已进入采集状态", win._exp_phase)
+
     ok = win._write_device_settings(avg_ms=100)
     check(not ok, "采集中写设备被拒绝")
     check(win._signal_state[0] == 1, "设备平均时间仍是 1 ms",

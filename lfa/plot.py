@@ -99,8 +99,8 @@ class LivePlot(QWidget):
         self.y_auto = True
         self.temp_unit = "C"                 # "C" 或 "K"，只影响显示
         #: 时间零点（perf ns）。设了它、且处于相对模式时，横轴的 0 就是
-        #: 按下「开始实验」那一刻；首个数据点通常会晚 ~300 ms（启动延迟），
-        #: 于是曲线从 0 之后一点才开始——这段空白是事实，如实画出来。
+        #: 电磁铁通电、激光真正打到样品的那一刻（由板载时间戳换算而来）。
+        #: 数据起点通常在 0 之前（开火前预采集的基线），那段负时间如实画出。
         self.zero_perf_ns: int | None = None
         self._rel_mode = False
 
@@ -154,8 +154,11 @@ class LivePlot(QWidget):
         if wall_ns is None:
             self._zero_line.setVisible(False)
             return
-        x = (wall_ns - self.session_wall_ns) / NS
-        self._zero_line.setPos(x)
+        if self._rel_mode:
+            # 相对模式下横轴的 0 就是零点，竖线固定在 0 而不是靠会话起点换算
+            self._zero_line.setPos(0.0)
+        else:
+            self._zero_line.setPos((int(wall_ns) - self.session_wall_ns) / NS)
         self._zero_line.setVisible(True)
 
     def set_rel_mode(self, on: bool) -> None:
@@ -166,7 +169,8 @@ class LivePlot(QWidget):
         """
         self._rel_mode = bool(on)
         self.axis.set_rel_mode(self._rel_mode)
-        self.plot.setLabel("bottom", "时间 / s" if self._rel_mode else "时间（墙钟）")
+        self.plot.setLabel("bottom", "时间 / s（0 = 激光脉冲）" if self._rel_mode
+                           else "时间（墙钟）")
         self.view_changed.emit()
 
     def set_zero_perf(self, perf_ns: int | None) -> None:
@@ -184,6 +188,14 @@ class LivePlot(QWidget):
     def resume_follow(self) -> None:
         self.follow = True
         self.view_changed.emit()
+
+    def rel_time_text(self) -> str:
+        """最新样本相对时间零点的时刻，用于状态栏/左栏显示。"""
+        st = self.store
+        if st.is_empty or self.zero_perf_ns is None:
+            return ""
+        x = (int(st.t_perf_all[-1]) - self.zero_perf_ns) / NS
+        return f"t = {x:+.3f} s"
 
     # ---------- 刷新 ----------
     def _on_manual(self) -> None:
@@ -212,11 +224,16 @@ class LivePlot(QWidget):
         # 正确思路：**限制视图左边缘的落后量**，右侧允许落后（右侧落后只是
         # 新点晚一点出现，不会产生空白，而左侧落后一定会留白）。
         if span is None:
-            x0_target = 0.0
-            x1_target = max(x_end, 1e-3)
+            # 全览：左端取"数据起点与 0 中更靠前的一个"。相对模式下数据起点
+            # 是负的（开火前预采集的基线），必须露出来，否则看不到脉冲前的本底。
+            x0_target = min(float(x[0]), 0.0) if self._rel_mode else float(x[0])
+            x1_target = max(x_end, x0_target + 1e-3)
         else:
             x1_target = x_end
-            x0_target = max(0.0, x_end - span)
+            # 左端不能钳到 0：相对模式下 0 是脉冲时刻，前面还有基线。
+            # 钳到 0 会把预采集段切掉，看起来像"零点前后都没有数据"。
+            anchor0 = min(float(x[0]), 0.0) if self._rel_mode else float(x[0])
+            x0_target = max(anchor0, x_end - span)
 
         if self.follow:
             target_span = max(x1_target - x0_target, 1e-9)

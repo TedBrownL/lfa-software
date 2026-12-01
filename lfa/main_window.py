@@ -27,10 +27,17 @@ from .optris import DeviceInfo
 from .plot import LivePlot
 from .store import TraceStore
 from .timebase import NS, TimeBase, format_wall
+from .trigger import SolenoidLink
 
 
 SPAN_CHOICES = [("10 s", 10.0), ("30 s", 30.0), ("60 s", 60.0),
                 ("5 min", 300.0), ("全览", None)]
+
+#: 开火前的预采集时长（ms）。这段数据在时间零点**之前**，是净温升之前的
+#: 本底基线：没有它就无法判断"升温了多少"，也无法看出零点附近是否已有扰动。
+#: 600 ms 足够覆盖测温仪 1 ms 平均时间下的建立过程，又不会让实验白等。
+PRE_ROLL_MS = 600
+
 
 
 class MainWindow(QMainWindow):
@@ -47,12 +54,23 @@ class MainWindow(QMainWindow):
         self.acq = AcquisitionController(self.timebase)
         self.device_info: DeviceInfo | None = None
         self.zero_wall_ns: int | None = None
+        #: 时间零点对应的 perf 时间戳（由电磁铁固件的板载时间戳换算而来）
+        self._zero_perf_ns: int | None = None
         self.session_notes: list[str] = []
         self.current_unit = "C"
         #: 实验状态：None=空闲，否则为进行中的 ExperimentConfig
         self.exp_cfg: ExperimentConfig | None = None
         #: 结果窗口（打开期间禁止再开始实验）
         self.result_win = None
+
+        # ---- 激光触发（电磁铁）----
+        self.trig = SolenoidLink()
+        #: 实验状态机：idle → arming（等预采集）→ firing（已开火，等回报）→ running
+        self._exp_phase = "idle"
+        self._arm_deadline = 0.0          # perf_counter 时刻，到点开火
+        self._arm_timer = QTimer(self)
+        self._arm_timer.setInterval(5)
+        self._arm_timer.timeout.connect(self._on_arm_tick)
 
         self._build_ui()
         self._connect()
@@ -281,8 +299,15 @@ class MainWindow(QMainWindow):
         self.sp_pulsen = QSpinBox()
         self.sp_pulsen.setRange(1, 100)
         self.sp_pulsen.setValue(1)
-        self.sp_pulsen.setToolTip("脉冲数，必须是 >= 1 的整数。")
+        self.sp_pulsen.setToolTip("脉冲数，必须是 >= 1 的整数。\n"
+                                  "每个脉冲 = 电磁铁通电一次（挡片移开一次）。")
         f.addRow("脉冲数", self.sp_pulsen)
+
+        self.sp_gap = _dspin(0.05, 60.0, 1.0, 0.1, " s")
+        self.sp_gap.setToolTip(
+            "多脉冲时，相邻两次遮挡之间的间隔（挡片处于挡光位的时间）。\n"
+            "间隔太短，样品还没冷却到基线，相邻峰就会连成一片。")
+        f.addRow("脉冲间隔", self.sp_gap)
 
         # 样品：下拉可选预设，也可直接输入材料名（此时用默认参数）
         self.cb_material = QComboBox()
@@ -311,8 +336,8 @@ class MainWindow(QMainWindow):
         f_run = QFormLayout(gb_run)
         self.btn_exp_start = QPushButton("开始实验")
         self.btn_exp_start.setToolTip(
-            "以按下此刻为**时间零点**，开始记录温升曲线。\n"
-            "接入机械遮挡后，零点将改为硬件触发边沿。")
+            "连接激光触发，先预采集约 0.6 s 基线，然后由单片机施加激光脉冲；\n"
+            "**脉冲真正开始的时刻**（板载时间戳换算后）记为时间零点。")
         self.btn_exp_stop = QPushButton("结束实验")
         self.btn_exp_stop.setEnabled(False)
         f_run.addRow(self.btn_exp_start)
@@ -322,24 +347,108 @@ class MainWindow(QMainWindow):
         f_run.addRow(self.lbl_exp_state)
         pl.addWidget(gb_run)
 
+        # 激光触发链路：电磁铁（UNO + 继电器）是"激光脉冲"的执行者，
+        # 它同时也是时间零点的来源，所以放在实验栏里而不是左栏。
+        gb_trig = QGroupBox("激光触发（电磁铁）")
+        f_trig = QFormLayout(gb_trig)
+        self.cb_trig_port = QComboBox()
+        self.btn_trig_scan = QPushButton("刷新")
+        row_t = QHBoxLayout()
+        row_t.addWidget(self.cb_trig_port, 1)
+        row_t.addWidget(self.btn_trig_scan)
+        f_trig.addRow("串口", _wrap(row_t))
+        self.btn_trig_connect = QPushButton("连接电磁铁")
+        f_trig.addRow(self.btn_trig_connect)
+        self.lbl_trig = QLabel("未连接")
+        self.lbl_trig.setWordWrap(True)
+        f_trig.addRow(self.lbl_trig)
+        pl.addWidget(gb_trig)
+
         pl.addStretch(1)
         return panel
 
     def _fill_ports(self) -> None:
+        """同时填充测温仪与电磁铁两个串口下拉框。
+
+        两个设备各要一个串口，靠 USB 描述区分：测温仪是 Optris 的 USB
+        串行设备（VID 0x1FC9 附近），电磁铁是 CH340（VID 0x1A86）。
+        识别不出来时把全部可用口都列出来，让用户自己选——宁可选错，
+        也不要因为"猜错"让设备选不到。
+        """
         import serial.tools.list_ports as lp
 
-        cur = self.cb_port.currentData()
-        self.cb_port.clear()
+        ports = []
         for p in sorted(lp.comports(), key=lambda x: x.device):
             hwid = p.hwid or ""
             if "BTHENUM" in hwid:          # 蓝牙虚拟串口，与课题无关
                 continue
-            desc = (p.description or "").strip()
-            self.cb_port.addItem(f"{p.device} — {desc}", p.device)
+            ports.append(p)
+
+        cur = self.cb_port.currentData()
+        self.cb_port.clear()
+        for p in ports:
+            self.cb_port.addItem(f"{p.device} — {(p.description or '').strip()}",
+                                 p.device)
         if cur:
             idx = self.cb_port.findData(cur)
             if idx >= 0:
                 self.cb_port.setCurrentIndex(idx)
+
+        # 电磁铁：只列 CH340（UNO 的 USB-串口芯片），有多个时按口序
+        # （_build_ui 里第一次调用本函数时，实验栏还没建出来，跳过）
+        if not hasattr(self, "cb_trig_port"):
+            return
+        cur_t = self.cb_trig_port.currentData()
+        self.cb_trig_port.clear()
+        for p in ports:
+            if p.vid == 0x1A86:
+                self.cb_trig_port.addItem(
+                    f"{p.device} — {(p.description or '').strip()}", p.device)
+        if cur_t:
+            idx = self.cb_trig_port.findData(cur_t)
+            if idx >= 0:
+                self.cb_trig_port.setCurrentIndex(idx)
+
+    # ---------------- 激光触发 ----------------
+    def _on_trig_connect(self) -> None:
+        if self.trig.state == "ready":
+            self.trig.close()
+            self._render_trigger()
+            return
+        port = self.cb_trig_port.currentData()
+        if not port:
+            QMessageBox.warning(
+                self, "没有串口",
+                "没有找到 CH340 串口。请确认 UNO 已插好，然后点「刷新」。")
+            return
+        self.trig.open_async(port)
+        self.btn_trig_connect.setEnabled(False)
+        self._render_trigger()
+
+    def _render_trigger(self) -> None:
+        st = self.trig.snapshot()
+        state = st["state"]
+        if state == "ready":
+            self.lbl_trig.setText(
+                f"✓ {st['port']}　固件 v{st['firmware']}\n"
+                f"零点精度 ±{st['uncertainty_ms']:.2f} ms")
+            self.lbl_trig.setStyleSheet("color:#1a7f37;font-weight:600;")
+            self.btn_trig_connect.setText("断开")
+            self.btn_trig_connect.setEnabled(True)
+        elif state == "connecting":
+            self.lbl_trig.setText(st["message"])
+            self.lbl_trig.setStyleSheet("color:#b8860b;font-weight:600;")
+            self.btn_trig_connect.setText("连接电磁铁")
+        elif state == "error":
+            self.lbl_trig.setText("⚠ " + st["message"])
+            self.lbl_trig.setStyleSheet("color:#c0392b;font-weight:600;")
+            self.btn_trig_connect.setText("重新连接")
+            self.btn_trig_connect.setEnabled(True)
+        else:
+            self.lbl_trig.setText("未连接")
+            self.lbl_trig.setStyleSheet("")
+            self.btn_trig_connect.setText("连接电磁铁")
+            self.btn_trig_connect.setEnabled(True)
 
     # ---------------- 信号 ----------------
     def _connect(self) -> None:
@@ -364,6 +473,10 @@ class MainWindow(QMainWindow):
         self.btn_exp_start.clicked.connect(self._start_experiment)
         self.btn_exp_stop.clicked.connect(self._stop_experiment)
         self.cb_material.currentTextChanged.connect(self._on_material_changed)
+
+        # 激光触发
+        self.btn_trig_scan.clicked.connect(self._on_rescan)
+        self.btn_trig_connect.clicked.connect(self._on_trig_connect)
 
         self.acq.block_ready.connect(self._on_block)
         self.acq.opened.connect(self._on_opened)
@@ -594,6 +707,7 @@ class MainWindow(QMainWindow):
             laser_power_w=float(self.sp_power.value()),
             pulse_width_s=float(self.sp_pulsew.value()),
             pulse_count=int(self.sp_pulsen.value()),
+            pulse_gap_s=float(self.sp_gap.value()),
             material=(self.cb_material.currentText() or "").strip(),
             specific_heat=float(self.sp_heat.value()),
             density=float(self.sp_density.value()),
@@ -618,43 +732,178 @@ class MainWindow(QMainWindow):
             return
         if not self._ensure_signal_ready():
             return
+        # 激光侧必须就绪：时间零点由电磁铁动作给出，没有它就没有零点，
+        # 数据只能算"温度记录"而不是"一次 LFA 脉冲实验"。
+        if self.trig.state != "ready":
+            QMessageBox.warning(
+                self, "激光触发未连接",
+                "「激光触发（电磁铁）」还没连上。\n\n"
+                "先确认 UNO 的 USB 插好、点「连接电磁铁」，看到绿色的"
+                "「✓ COMx 固件 v…」之后才能开始实验——\n"
+                "时间零点要靠它给出的板载时间戳，否则无法确定脉冲起点。")
+            return
 
         cfg = self._collect_config()
         cfg.started_at = time.strftime("%Y-%m-%d %H:%M:%S")
-        # 时间零点：按下按钮这一刻的墙钟。机械遮挡方案接入后，
-        # 这一行要改成硬件触发边沿的时间戳（其余逻辑不变）。
-        zero_ns = self.timebase.wall_now()
-        cfg.zero_wall_ns = int(zero_ns)
+        cfg.zero_wall_ns = 0             # 真正开火后填
+        cfg.trigger_port = self.trig.port
 
         self.store.clear()
-        self.zero_wall_ns = int(zero_ns)
-        self.plot.start_session(int(zero_ns))
-        self.plot.set_zero_time(int(zero_ns))
-        self._follow_started = False
+        self.zero_wall_ns = None
+        self._zero_perf_ns = None
         self.exp_cfg = cfg
+        self._fire_result = None
+        self._exp_phase = "starting"
+        self._pre_roll_started = False
+        self._fire_seq_seen = -1
+        #: arming 阶段的兜底超时（perf_counter 时刻）。采集端一块数据都推不上来
+        #: 时（子进程起不来、串口无响应），不能永远停在"建立基线"——
+        #: 那样按钮全灰、用户只能杀进程。到点仍未开火就明确报错中止。
+        self._arm_hard_deadline = 0.0
 
         acq_cfg = AcquisitionConfig(
             port=port,
             baudrate=int(self.cb_baud.currentText()),
             block_size=self.sp_block.value(),
         )
+        # 先按墙钟出图：此时零点还不知道（要等板子回报通电时刻）。
+        # 开火后立刻切到相对时间，横轴 0 = 真正的出光时刻。
+        self.plot.start_session(self.timebase.wall_now())
+        self.plot.set_rel_mode(False)
+        self.plot.set_zero_time(None)
+        self.plot.set_zero_perf(None)
+        self._follow_started = False
+
         self.acq.start(acq_cfg)
         self.btn_exp_start.setEnabled(False)
-        self.btn_exp_stop.setEnabled(True)
+        self.btn_exp_stop.setEnabled(False)      # 开火前不能结束
         self.btn_start.setEnabled(False)
-        # 横轴切到"距离零点多少秒"：0 就是按下本按钮的那一刻，曲线从左往右
-        # 从 0 长出来，而不是从墙钟时刻或第一个数据点开始。
-        self.plot.set_zero_perf(self.zero_perf_ns())
+        self.lbl_exp_state.setText("正在建立基线 …")
+        self.lbl_exp_state.setStyleSheet("color:#b8860b;font-weight:600;")
+        self.statusBar().showMessage("正在建立基线，随后自动施加激光脉冲 …")
+        # 采集端若 8 s 还拿不到任何数据，就不必再等了（正常情况 <1 s）
+        self._arm_hard_deadline = time.perf_counter() + 8.0
+        self._arm_timer.start()
+
+    def _arm_after_pre_roll(self) -> None:
+        """首批数据到手后开始计时：预采集 ``PRE_ROLL_MS`` 再开火。
+
+        为什么要等首批数据：开火是有代价的（激光打一次样品就多一次热历史），
+        若采集进程还没真正开始（spawn 要 ~300 ms），零点之前的基线就是空的，
+        判定温升时就失去了本底参照。
+        """
+        if self._exp_phase != "arming":
+            return
+        if not self._pre_roll_started:
+            # 首批数据还没到，倒计时起点未知；等 _on_block 把它立起来
+            return
+        remain = self._arm_deadline - time.perf_counter()
+        if remain > 0:
+            self.lbl_exp_state.setText(
+                f"正在建立基线 …\n{remain * 1000:.0f} ms 后施加脉冲")
+            return
+        self._arm_timer.stop()
+        self._exp_phase = "firing"
+        on_ms = max(1, int(round(self.exp_cfg.pulse_width_s * 1000)))
+        n = max(1, int(self.exp_cfg.pulse_count))
+        off_ms = max(0, int(round(self.exp_cfg.pulse_gap_s * 1000)))
+        self.lbl_exp_state.setText(f"正在施加脉冲（{n} × {on_ms} ms）…")
+        self.statusBar().showMessage(
+            f"已发出触发命令：{n} 个脉冲，脉宽 {on_ms} ms"
+            + (f"，间隔 {off_ms} ms" if n > 1 else ""))
+        if not self.trig.fire_async(on_ms=on_ms, n_pulses=n, off_ms=off_ms):
+            self._on_fire_failed("触发链路忙或已断开，未能施加脉冲")
+            return
+        # 这里**不能**停掉定时器：脉冲的结束回报要在 firing 阶段轮询。
+        # 早先版本停掉了它，结果"等回报"完全依赖界面的 16 ms 重绘回调，
+        # 一旦重绘抛异常（例如绘图数据形状不一致）实验就会永久卡在"施加脉冲"。
+        self._arm_timer.start()
+
+    def _on_arm_tick(self) -> None:
+        if self._exp_phase == "starting" and self._arm_hard_deadline:
+            if (time.perf_counter() > self._arm_hard_deadline):
+                self._on_fire_failed(
+                    "采集端 8 s 内没有推上任何数据，无法建立基线。\n"
+                    "请检查测温仪串口是否被其他程序占用。")
+            return
+        if self._exp_phase == "arming":
+            self._arm_after_pre_roll()
+        elif self._exp_phase == "firing":
+            self._poll_fire_result()
+
+    def _poll_fire_result(self) -> None:
+        """轮询电磁铁那边有没有开出结果（后台线程完成后置 result_seq）。
+
+        只认**本次**开火的结果：``fire_pending`` 为真时说明后台线程还没走完，
+        此时 ``last_result`` 仍是上一轮的值，读它就会把旧结论当成本次的。
+        """
+        if self.trig.fire_pending:
+            return
+        res = self.trig.last_result
+        if not res.ok:
+            self._on_fire_failed(res.reason or "脉冲未施加")
+            return
+
+        # ---- 时间零点：板子记的通电时刻，已换算到 PC 单调时钟 ----
+        self._zero_perf_ns = int(res.zero_perf_ns)
+        zero_wall = self.timebase.wall_from_perf(self._zero_perf_ns)
+        self.zero_wall_ns = int(zero_wall)
+        cfg = self.exp_cfg
+        cfg.zero_wall_ns = int(zero_wall)
+        cfg.start_delay_s = 0.0          # 结束后按实际首点重算
+        cfg.trigger_offset_ms = float(res.offset_ms)
+        cfg.trigger_uncertainty_ms = float(res.uncertainty_ms)
+        cfg.trigger_ok = bool(res.done_ok)
+
+        self.plot.set_zero_perf(self._zero_perf_ns)
         self.plot.set_rel_mode(True)
-        self.lbl_exp_state.setText(
-            f"进行中\n零点 {format_wall(int(zero_ns))}\n0 点")
+        self.plot.set_zero_time(int(zero_wall))
+        self._follow_started = True
+
+        self._exp_phase = "running"
+        self._arm_timer.stop()
+        self.btn_exp_stop.setEnabled(True)
         self.lbl_exp_state.setStyleSheet("color:#c0392b;font-weight:600;")
-        self.statusBar().showMessage("实验中 …（此刻为时间零点）")
+        warn = "" if res.done_ok else "\n⚠ 未收到完整的结束回报"
+        self.lbl_exp_state.setText(
+            f"进行中：{res.n_pulses} 个脉冲\n"
+            f"零点 {format_wall(int(zero_wall))}\n"
+            f"（脉冲真正开始的时刻，±{res.uncertainty_ms:.2f} ms）{warn}")
+        self.statusBar().showMessage(
+            f"实验进行中，时间零点已锁定（{res.n_pulses} × {res.on_ms} ms，"
+            f"零点不确定度 ±{res.uncertainty_ms:.2f} ms）")
+
+    def _on_fire_failed(self, reason: str) -> None:
+        """脉冲没打出去：这次实验没有意义，停采并如实说明。"""
+        self._arm_timer.stop()
+        self._exp_phase = "idle"
+        self.exp_cfg = None
+        self.trig.submit_retract()
+        self.acq.stop()
+        self._reset_experiment_ui()
+        QMessageBox.critical(
+            self, "激光脉冲未施加",
+            f"{reason}\n\n本次实验已中止：没有脉冲就没有时间零点，"
+            "采到的只是无扰动的温度记录。\n"
+            "挡片已复位到挡光位。请检查电磁铁接线/电源后重试。")
+        self.statusBar().showMessage(f"实验中止：{reason}")
+
 
     def _stop_experiment(self) -> None:
         """结束实验：停采 → 分析 → 弹出结果窗口。"""
         if self.exp_cfg is None:
             return
+        if self._exp_phase in ("starting", "arming", "firing"):
+            # 还没开火就结束：这次没有脉冲，等于白测
+            self._arm_timer.stop()
+            self._exp_phase = "idle"
+            self.exp_cfg = None
+            self.trig.submit_retract()
+            self.acq.stop()
+            self._reset_experiment_ui()
+            self.statusBar().showMessage("已在施加脉冲前结束，本次未记录结果")
+            return
+        self._exp_phase = "finishing"
         self.btn_exp_stop.setEnabled(False)
         self.lbl_exp_state.setText("正在结束 …")
         self.statusBar().showMessage("正在结束实验 …")
@@ -678,14 +927,14 @@ class MainWindow(QMainWindow):
 
         t_perf = self.store.t_perf_all
         temp = self.store.temp_all.astype(np.float64)
-        # 相对时间零点（不是相对会话起点）：零点就是按下开始实验的时刻
+        # 相对时间零点（脉冲真正开始的时刻）。零点之前已经采到的基线是负时间，
+        # 如实保留——它是判"升温了多少"的本底参照。
         t = (t_perf - self.zero_perf_ns()) / NS
         cfg.n_samples = int(n)
         dur = float(t[-1] - t[0]) if n > 1 else 0.0
         cfg.sample_rate_hz = (n - 1) / dur if dur > 0 else 0.0
-        # 启动延迟：零点到首点之间是空的。真机实测约 300 ms，其中约
-        # 280 ms 是子进程 spawn。这个数必须记录并显示——它直接决定
-        # "零点相对真实出光时刻"的误差，机械遮挡方案要压掉的就是它。
+        # 数据起点相对零点的位置。接了机械遮挡后通常是负值（预采集基线），
+        # 早期无触发版本是正值（子进程 spawn 造成的空档）。
         cfg.start_delay_s = float(t[0])
 
         res = analyze(t, temp, cfg)
@@ -708,10 +957,14 @@ class MainWindow(QMainWindow):
     def zero_perf_ns(self) -> int:
         """时间零点对应的 perf 时间戳。
 
-        采集存的是 perf 时间戳，而零点记的是墙钟。两者通过 TimeBase 换算：
-        ``wall = anchor_wall + (perf - anchor_perf)`` 逆解即可。
-        用同一个锚点，保证零点与数据在同一时间基准上。
+        机械遮挡方案下，零点直接由电磁铁固件回报的板载时间戳给出
+        （见 :class:`lfa.trigger.SolenoidLink`），已经是 PC 的
+        ``perf_counter_ns()`` 时间基，与采集数据可直接相减，不必再经墙钟换算。
         """
+        if self._zero_perf_ns is not None:
+            return int(self._zero_perf_ns)
+        if self.zero_wall_ns is None:
+            return TimeBase.perf_now()
         ap, aw = self.timebase.anchor()
         return int(self.zero_wall_ns) - aw + ap
 
@@ -720,6 +973,8 @@ class MainWindow(QMainWindow):
         self._reset_experiment_ui()
 
     def _reset_experiment_ui(self) -> None:
+        self._arm_timer.stop()
+        self._exp_phase = "idle"
         self.btn_exp_start.setEnabled(True)
         self.btn_exp_stop.setEnabled(False)
         self.btn_start.setEnabled(True)
@@ -738,33 +993,48 @@ class MainWindow(QMainWindow):
         self.lbl_dev.setText(f"{info.port} @ {info.baudrate}\n"
                              f"SN {info.serial_number}  FW {info.firmware}")
         self.statusBar().showMessage("采集中 …")
+        # 正式实验：设备一打开就进入"建立基线 → 开火"的流程。
+        # 预览采集（exp_cfg 为 None）不触发激光。
+        if self.exp_cfg is not None and self._exp_phase == "starting":
+            self._exp_phase = "arming"
 
     def _on_block(self, block) -> None:
         self.store.append_block(block.t_perf_ns, block.t_wall_ns, block.temp_c)
         self._dirty = True          # 有数据才重绘，没数据不白刷
         # 预览采集时用首点确定会话起点，使横轴零点与数据严格对齐。
-        # 正式实验不这样做：零点必须是"按下开始实验"的时刻，否则 AM 区间
-        # 会被首点之前的空白吃掉，标注就与真实时间对不上。
+        # 正式实验不这样做：零点必须由脉冲给出，否则 AM 区间会错位。
         if self.exp_cfg is None:
             if not getattr(self, "_follow_started", False) and len(self.store):
                 self.plot.start_session(int(self.store.t_wall_all[0]))
                 self._follow_started = True
+        elif self._exp_phase == "arming":
+            # 整段实验里唯一需要"看数据说话"的时机：首批数据到了，
+            # 从这里开始倒计时，保证零点之前真的有一段基线。
+            if not self._pre_roll_started:
+                self._pre_roll_started = True
+                self._arm_deadline = time.perf_counter() + PRE_ROLL_MS / 1000.0
+                self._arm_timer.start()
 
     def _on_failed(self, msg: str) -> None:
         QMessageBox.critical(self, "采集错误", msg)
         self.statusBar().showMessage(msg)
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
+        self._arm_timer.stop()
         if self.exp_cfg is not None:
             self.exp_cfg = None
+            self._exp_phase = "idle"
+            self.trig.submit_retract()
             self._reset_experiment_ui()
 
     def _on_stopped(self) -> None:
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_export.setEnabled(len(self.store) > 0)
+        self._arm_timer.stop()
         # 实验结束走结果窗口；预览采集只更新状态栏
         if self.exp_cfg is not None:
+            self._exp_phase = "idle"
             self._show_result()
             return
         # 预览采集结束后回到墙钟横轴，避免下次预览还停在相对模式
@@ -788,6 +1058,11 @@ class MainWindow(QMainWindow):
             self.plot.refresh()
             self._dirty = False
         self._update_readouts()
+        # 触发链路在后台线程里连接/开火，这里顺手把状态搬到界面上
+        if self.trig.busy or self.trig.state == "connecting":
+            self._render_trigger()
+        if self._exp_phase == "firing":
+            self._poll_fire_result()
 
     def _update_readouts(self) -> None:
         now = self.timebase.wall_now()
@@ -798,11 +1073,15 @@ class MainWindow(QMainWindow):
             v = t + 273.15 if self.current_unit == "K" else t
             self.lbl_temp.setText(f"{v:.1f} {unit}")
             self.lbl_count.setText(f"{len(self.store):,}")
-            if self.exp_cfg is not None:
+            # 只在真正采集中刷新这段文字：结束/开火阶段有自己的提示，
+            # 被这里覆盖掉会让"零点未定"变成一串 0。
+            if (self.exp_cfg is not None and self._exp_phase == "running"
+                    and self.zero_wall_ns):
                 self.lbl_exp_state.setText(
-                    f"进行中\n零点 "
-                    f"{format_wall(int(self.exp_cfg.zero_wall_ns))}\n"
-                    f"{len(self.store):,} 点")
+                    f"进行中：{self.exp_cfg.pulse_count} 个脉冲\n"
+                    f"零点 {format_wall(int(self.zero_wall_ns))}\n"
+                    f"{len(self.store):,} 点　"
+                    f"{self.plot.rel_time_text()}")
 
     def _update_rate(self) -> None:
         """瞬时采样率：取最近约 1 s 的窗口，而不是整段平均。

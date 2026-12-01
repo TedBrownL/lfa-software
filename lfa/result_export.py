@@ -37,6 +37,9 @@ def _csv_bytes(t: np.ndarray, temp_c: np.ndarray,
     buf.write(f"# 时间零点(墙钟): {format_wall_iso(cfg.zero_wall_ns)}"
               if cfg.zero_wall_ns else "# 时间零点: 未记录")
     buf.write("\n")
+    buf.write(f"# 零点含义: 电磁铁通电、激光脉冲开始的时刻（板载时间戳换算）\n")
+    if cfg.trigger_uncertainty_ms:
+        buf.write(f"# 零点不确定度: ±{cfg.trigger_uncertainty_ms:.2f} ms\n")
     buf.write(f"# 样品: {cfg.material or '未填写'}  "
               f"比热容 {cfg.specific_heat:g} J/(kg·K)  "
               f"密度 {cfg.density:g} kg/m³\n")
@@ -140,10 +143,10 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
                         f"{_label_tex(iv.label)}  {iv.duration:.4f} s",
                         ha="center", va="bottom", fontsize=9, color="#222222")
 
-    ax.set_xlim(min(0.0, float(t[0])) - 0.01 * max(float(t[-1]), 1e-3),
+    ax.set_xlim(min(0.0, float(t[0])) - 0.01 * max(float(t[-1]) - min(0.0, float(t[0])), 1e-3),
                 float(t[-1]) * 1.01)
     ax.set_ylim(ylo, yhi)
-    ax.set_xlabel("时间 / s", fontsize=12)
+    ax.set_xlabel("时间 / s（0 = 激光脉冲）", fontsize=12)
     ax.set_ylabel(f"温度 / {unit_sym}", fontsize=12)
     ax.tick_params(labelsize=10)
     # 刻度不要用 1e-3 这种科学计数法，直接给小数

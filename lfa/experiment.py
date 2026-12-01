@@ -104,8 +104,16 @@ class ExperimentConfig:
     ended_at: str = ""
     sample_rate_hz: float = 0.0
     n_samples: int = 0
-    #: 零点到首个数据点的时间（s）。零点此刻起其实还没有数据，这段是空的。
+    #: 零点到数据起点的时间（s）。接了机械遮挡后有预采集基线，这个值为**负**，
+    #: 表示零点之前已经采了多久（这段是净温升之前的本底，用于定基线）。
     start_delay_s: float = 0.0
+
+    # 激光触发（电磁铁遮挡）信息
+    pulse_gap_s: float = 1.0                 # 多脉冲时相邻脉冲之间的断电间隔 s
+    trigger_port: str = ""                   # 电磁铁所在串口
+    trigger_offset_ms: float = 0.0           # 板载时钟与电脑单调时钟的偏差
+    trigger_uncertainty_ms: float = 0.0      # 零点估计的不确定度
+    trigger_ok: bool = True                  # 脉冲是否确认执行完毕
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -125,12 +133,17 @@ class ExperimentConfig:
             f"测温半径：{self.radius_mm:g} mm",
             f"环境温度：{self.ambient_k:g} K",
             f"激光功率：{self.laser_power_w:g} W",
-            f"脉冲时间：{self.pulse_width_s:g} s × {self.pulse_count}",
+            f"脉冲：{self.pulse_width_s:g} s × {self.pulse_count}",
             f"开始：{self.started_at or '—'}",
         ]
-        if self.start_delay_s:
-            lines.append(f"启动延迟：{self.start_delay_s * 1000:.0f} ms "
-                         f"（零点后空白）")
+        if self.pulse_count > 1:
+            lines.insert(7, f"脉冲间隔：{self.pulse_gap_s:g} s")
+        if self.start_delay_s < 0:
+            lines.append(f"零点前基线：{-self.start_delay_s * 1000:.0f} ms")
+        elif self.start_delay_s > 0:
+            lines.append(f"启动延迟：{self.start_delay_s * 1000:.0f} ms（零点后空白）")
+        if self.trigger_uncertainty_ms:
+            lines.append(f"零点精度：±{self.trigger_uncertainty_ms:.2f} ms")
         return lines
 
 
@@ -473,6 +486,10 @@ def analyze(t: np.ndarray, temp: np.ndarray,
     t_a = float(t[0])
     t_b = float(t[-1])
     res.t_b = t_b
+    # A（实验起点）取**时间零点**：接了机械遮挡后，数据起点在零点之前
+    # （开火前的预采集基线），但 4:1 的比例是相对脉冲时刻定义的，
+    # 基线不能算进 AM，否则 AM 里大半是平的，截出来的图看不出升温沿。
+    t_a_lab = max(t_a, 0.0)
 
     # ---- 温升幅度：必须是"成形的抬升"，不是极端分位数之差 ----
     # 最初用 p99.5 - p0.5。真机上栽了跟头：静止物体的 3.3 万个样本里，
@@ -557,9 +574,12 @@ def analyze(t: np.ndarray, temp: np.ndarray,
     res.peaks = peaks
 
     # ---- 截取窗口 ----
+    # A 取**时间零点**（脉冲时刻）：4:1 的比例是相对脉冲定义的。
+    # 若数据起点在零点之前（开火前基线），基线不算进 AM——否则 AM 里
+    # 大半是平的，图上的升温沿会被压扁，比例也失去意义。
     if len(peaks) == 1:
         m1 = peaks[0].t
-        tail = (m1 - t_a) / TAIL_RATIO
+        tail = (m1 - t_a_lab) / TAIL_RATIO
         t_end = m1 + tail
     else:
         mn = peaks[-1].t
@@ -575,10 +595,17 @@ def analyze(t: np.ndarray, temp: np.ndarray,
     if t_end > t_b + 1e-9:
         res.window_clamped = True
         t_end = t_b
-    res.window = (t_a, t_end)
+
+    # 展示窗口的左端保留一段零点前的基线（最多占脉冲后窗口的 25%）：
+    # 它让人一眼看出脉冲前的本底与噪声水平，是判断"这个峰是真的"的依据。
+    # 基线太长则压缩曲线的可读性，所以按比例设上限。
+    show_start = t_a
+    if t_a < 0.0:
+        show_start = max(t_a, -0.25 * max(t_end, 1e-3))
+    res.window = (float(show_start), t_end)
 
     # ---- 标注区间：A→M1, M1→M2, ..., Mn→B' ----
-    bounds = [t_a] + [p.t for p in peaks] + [t_end]
+    bounds = [t_a_lab] + [p.t for p in peaks] + [t_end]
     labels = []
     if len(peaks) == 1:
         # 需求里单脉冲写作 AM 与 MB'；这里统一成带下标的形式，与多脉冲一致
@@ -614,10 +641,24 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
         f"- 实验结束：{cfg.ended_at or '—'}",
         f"- 采样点：{cfg.n_samples:,}",
         f"- 平均采样率：{cfg.sample_rate_hz:,.0f} Hz",
-        f"- 启动延迟：{cfg.start_delay_s * 1000:.0f} ms（零点至首点）",
+    ]
+    if cfg.start_delay_s < 0:
+        lines.append(f"- 零点前基线：{-cfg.start_delay_s * 1000:.0f} ms"
+                     "（脉冲之前的本底，用于判断真实温升）")
+    elif cfg.start_delay_s > 0:
+        lines.append(f"- 启动延迟：{cfg.start_delay_s * 1000:.0f} ms（零点至首点）")
+    if cfg.trigger_uncertainty_ms:
+        lines.append(f"- 时间零点：电磁铁通电时刻（板载时间戳换算），"
+                     f"不确定度 ±{cfg.trigger_uncertainty_ms:.2f} ms")
+        lines.append(f"- 板载时钟与电脑时钟偏差：{cfg.trigger_offset_ms:.1f} ms"
+                     f"（已补偿）")
+    if not cfg.trigger_ok:
+        lines.append("- ⚠ 脉冲未见完整结束回报：脉宽是否真的执行存在疑问")
+
+    lines += [
         "",
-        "> 启动延迟 = 按下「开始实验」到采到第一个数据点的时间。这段时间内"
-        "没有数据，零点只是一个时间标记。接入机械遮挡/硬件触发后会显著减小。",
+        "> 时间零点的物理含义：电磁铁通电、挡片移开、激光真正照到样品的那一刻，"
+        "由单片机在动作瞬间记录的 ``micros()`` 换算得到，不是按下按钮的时刻。",
         "",
         "## 实验配置",
         "",
@@ -629,7 +670,13 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
         f"| 测温半径 | {cfg.radius_mm:g} mm |",
         f"| 环境温度 | {cfg.ambient_k:g} K |",
         f"| 激光功率 | {cfg.laser_power_w:g} W |",
-        f"| 激光脉冲 | {cfg.pulse_width_s:g} s × {cfg.pulse_count} |",
+        f"| 激光脉宽 | {cfg.pulse_width_s:g} s |",
+        f"| 脉冲数 | {cfg.pulse_count} |",
+    ]
+    if cfg.pulse_count > 1:
+        lines.append(f"| 脉冲间隔 | {cfg.pulse_gap_s:g} s |")
+
+    lines += [
         "",
         "## 温升特征",
         "",

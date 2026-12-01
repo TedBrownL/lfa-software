@@ -3,9 +3,10 @@
 与主界面的关系
 --------------
 * 主界面负责"采"，本窗口负责"看这一次实验的结果"。
-* 曲线横轴用**相对时间零点的秒数**，且从 **0 s 起**：0 就是按下
-  「开始实验」的那一刻。第一个数据点通常落在 0 之后约 0.3 s（启动延迟），
-  这段空白会如实画出来并标注，而不是把曲线硬挪到 0。
+* 曲线横轴用**相对时间零点的秒数**：0 就是电磁铁通电、激光脉冲真正开始的
+  那一刻（由单片机在动作瞬间记录的 ``micros()`` 换算到电脑时钟）。
+  零点**之前**还有一段开火前预采集的基线（负时间），它保留在图上——
+  这是判断"升温了多少、峰是不是真的"的本底参照。
 * 平滑只作用在显示上。峰值识别在原始数据上做（见 :mod:`lfa.experiment`），
   所以拖动滑条时标注位置不会跳。
 """
@@ -143,11 +144,16 @@ class ResultWindow(QMainWindow):
         self.plot = pg.PlotWidget()
         self.plot.showGrid(x=False, y=False)
         self.plot.setLabel("left", unit_label(self.unit))
-        self.plot.setLabel("bottom", "时间 / s")
+        self.plot.setLabel("bottom", "时间 / s（0 = 激光脉冲）")
         self.plot.getPlotItem().setDownsampling(auto=False)
         self._curve = self.plot.plot(pen=pg.mkPen("#c0392b", width=1.4))
         self._markers: list = []
         self._bands: list = []
+        # 零点竖虚线：横轴 0 = 激光脉冲真正开始的时刻。左侧是开火前的基线。
+        self._zero_line = pg.InfiniteLine(
+            angle=90, movable=False,
+            pen=pg.mkPen("#2c7fb8", width=1.2, style=Qt.PenStyle.DashLine))
+        self.plot.addItem(self._zero_line)
         self.plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         root.addWidget(self.plot, 1)
 
@@ -198,17 +204,20 @@ class ResultWindow(QMainWindow):
         self._apply_full_view()
 
     def _apply_full_view(self) -> None:
-        """纵轴按「曲线 + 上方标注区」整体定范围；横轴固定从 0 s 起。
+        """纵轴按「曲线 + 上方标注区」整体定范围；横轴从数据起点（含基线）起。
 
-        横轴起点必须是 0（= 按下「开始实验」那一刻），不是第一个数据点。
-        启动延迟那段没有数据，图上就是一段空白——这是事实，应当画出来。
+        横轴的 0 = 激光脉冲真正开始的那一刻（零点），由电磁铁固件的时间戳给出。
+        零点**之前**那一段是开火前的预采集基线（负时间），它是判断"升温了多少"
+        的本底参照，必须露出来，因此左端不钳到 0；零点的位置用竖虚线标出。
         """
         if self.t.size == 0:
             return
 
         vb = self.plot.getViewBox()
-        x1 = max(float(self.t[-1]), 1e-3)
-        vb.setXRange(-x1 * 0.012, x1 * 1.012, padding=0)
+        x0 = min(float(self.t[0]), 0.0)
+        x1 = max(float(self.t[-1]), x0 + 1e-3)
+        pad = (x1 - x0) * 0.012
+        vb.setXRange(x0 - pad, x1 + pad, padding=0)
 
         ys = self._curve.yData
         if ys is None or not len(ys):

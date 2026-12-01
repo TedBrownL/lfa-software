@@ -41,6 +41,18 @@ cd /d/Experiment/ChuangII/LFA_Software/solenoid/firmware
 
 ## 用法
 
+### 作为 LFA 软件的一部分（推荐）
+
+主界面「实验配置 → 激光触发（电磁铁）」里选串口、点「连接电磁铁」，
+之后「开始实验」会**自动**施加脉冲，并用板载时间戳确定时间零点。
+零点换算、精度评估、脉冲状态都写在 `lfa/trigger.py` 里，不需要单独跑本目录脚本。
+
+零点换算：`zero = board_us×1000 + offset`，
+`offset = t_recv − board_us×1000 − RTT/2`（PING 7 次取中位数），
+不确定度实测 ±0.05 ms 量级。
+
+### 独立调试脚本
+
 ```bash
 PY=D:/MINICONDA/envs/casimir/python.exe
 
@@ -57,6 +69,8 @@ $PY solenoid_demo.py                         # 不给参数：交互菜单
 ## 串口协议
 
 115200 8N1，一行一条命令（`\n` 结尾），回复也一行一条。
+`ACK`/`DONE`/`FIRE` 里的 `t_us=` 是**板载 micros()**，LFA 软件拿它算时间零点，
+不是仅供调试的附注。
 
 | 命令 | 回复 | 说明 |
 |---|---|---|

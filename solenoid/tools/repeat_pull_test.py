@@ -108,16 +108,21 @@ def main() -> int:
             if i < N:
                 time.sleep(GAP_S)
 
-        # 无论成败都确保断电
-        s.reset_input_buffer()
-        s.write(b"STOP\n")
-        s.flush()
-        for _ in range(4):
-            ln = readline(s, 0.8)
-            if ln:
-                print(f"  收尾: {ln}")
-            if ln.startswith("ACK") or ln.startswith("ERR"):
-                break
+        # 无论成败都确保断电。端口若已死，这里会抛异常——
+        # 必须吞掉，否则会盖住"第几次失效"这个关键信息。
+        try:
+            s.reset_input_buffer()
+            s.write(b"STOP\n")
+            s.flush()
+            for _ in range(4):
+                ln = readline(s, 0.8)
+                if ln:
+                    print(f"  收尾: {ln}")
+                if ln.startswith("ACK") or ln.startswith("ERR") or ln.startswith("RETRACT"):
+                    break
+        except Exception as exc:
+            print(f"  收尾: 端口已失效，无法发 STOP（{type(exc).__name__}）")
+            print("        注：脉宽由单片机 micros() 计时，线圈已按时断电")
 
     finally:
         try:
