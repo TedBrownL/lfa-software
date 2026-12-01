@@ -35,6 +35,7 @@ PRESETS: dict[str, tuple[float, float]] = {
 
 DEFAULT_SPECIFIC_HEAT = 500.0
 DEFAULT_DENSITY = 7900.0
+DEFAULT_THICKNESS_MM = 1.0
 
 #: 判定「没有明显温升特征」的阈值（°C）。CT4ML 分辨率 0.1 °C，
 #: 真实 LFA 温升通常远大于此，因此 0.5 K 足以区分"没测到东西"与"测到了"。
@@ -97,6 +98,12 @@ class ExperimentConfig:
     specific_heat: float = DEFAULT_SPECIFIC_HEAT   # 比热容 J/(kg·K)
     density: float = DEFAULT_DENSITY               # 密度 kg/m³
     radius_mm: float = 10.0                  # 测温半径 mm
+    #: 样品厚度 mm。二维线源模型里的 P 是"单位厚度"的功率，所以厚度直接
+    #: 进入 k 的绝对值（k ∝ P ∝ 1/厚度）；填错多少，k 就错多少。
+    thickness_mm: float = DEFAULT_THICKNESS_MM
+    #: 样品表面对 1064 nm 的吸收率（0~1）。抛光金属远小于 1，是 k 的
+    #: 又一大不确定来源。
+    absorptivity: float = 1.0
 
     # 以下由程序填写
     started_at: str = ""                     # 实验开始时间（本地时间字符串）
@@ -131,13 +138,16 @@ class ExperimentConfig:
             f"比热容：{self.specific_heat:g} J/(kg·K)",
             f"密度：{self.density:g} kg/m³",
             f"测温半径：{self.radius_mm:g} mm",
+            f"样品厚度：{self.thickness_mm:g} mm",
+            f"表面吸收率：{self.absorptivity:g}",
             f"环境温度：{self.ambient_k:g} K",
             f"激光功率：{self.laser_power_w:g} W",
             f"脉冲：{self.pulse_width_s:g} s × {self.pulse_count}",
             f"开始：{self.started_at or '—'}",
         ]
         if self.pulse_count > 1:
-            lines.insert(7, f"脉冲间隔：{self.pulse_gap_s:g} s")
+            i = next(k for k, s in enumerate(lines) if s.startswith("脉冲："))
+            lines.insert(i + 1, f"脉冲间隔：{self.pulse_gap_s:g} s")
         if self.start_delay_s < 0:
             lines.append(f"零点前基线：{-self.start_delay_s * 1000:.0f} ms")
         elif self.start_delay_s > 0:
@@ -628,8 +638,12 @@ def analyze(t: np.ndarray, temp: np.ndarray,
 # --------------------------------------------------------------------------
 
 def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
-                     unit: str = "C") -> str:
-    """生成 result_*/实验结论.md 的正文。"""
+                     unit: str = "C", thermal=None) -> str:
+    """生成 result_*/实验结论.md 的正文。
+
+    ``thermal`` 是 :class:`lfa.theory.ThermalResult`；为 None 时跳过
+    热物性一节（老结果、或模型所需输入不全时）。
+    """
 
     def fmt_t(x: float) -> str:
         return f"{x:.4f} s"
@@ -668,6 +682,8 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
         f"| 比热容 | {cfg.specific_heat:g} J/(kg·K) |",
         f"| 密度 | {cfg.density:g} kg/m³ |",
         f"| 测温半径 | {cfg.radius_mm:g} mm |",
+        f"| 样品厚度 | {cfg.thickness_mm:g} mm |",
+        f"| 表面吸收率 | {cfg.absorptivity:g} |",
         f"| 环境温度 | {cfg.ambient_k:g} K |",
         f"| 激光功率 | {cfg.laser_power_w:g} W |",
         f"| 激光脉宽 | {cfg.pulse_width_s:g} s |",
@@ -721,16 +737,64 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
         lines.append("本次实验未获得可用的温升曲线，建议检查激光遮挡、"
                      "测温对准与平均时间设置后重测。")
 
-    lines += [
-        "",
-        "> 热导率与热扩散系数：理论公式及修正项仍在研究中，本版本**未计算**。",
-        "",
-    ]
+    if thermal is not None:
+        lines += _thermal_markdown(thermal)
+    else:
+        lines += [
+            "",
+            "> 热导率与热扩散系数：本次未计算（缺少模型所需输入）。",
+        ]
+
+    lines.append("")
     return "\n".join(lines)
 
 
+def _thermal_markdown(th) -> list[str]:
+    """热物性一节。公式、数值、诊断都写进去，单独看这个 md 也能复现。"""
+    if not th.ok:
+        return ["", "## 热物性", "", f"> ⚠ 未能计算：{th.reason}"]
+
+    out = [
+        "",
+        "## 热物性（二维线源模型）",
+        "",
+        "模型：无限大平面、中心点源、功率 P 从 t=0 持续 t₀ 后停止。",
+        "",
+        "```",
+        "Δθ(r,t) = P/(4πk) · [ E₁(r²/(4αt)) − E₁(r²/(4α(t−t₀)))·Θ(t−t₀) ]",
+        "α = r²/(4A),  A = t_peak·(1−u)·(−ln(1−u))/u,  u = t₀/t_peak",
+        "k = P·G/(4π·Δθ_peak),  G = E₁(A/t_peak) − E₁(A/(t_peak−t₀))",
+        "P = 激光功率 × 吸收率 / 样品厚度   （单位 W/m，即单位厚度功率）",
+        "```",
+        "",
+        "| 量 | 数值 |",
+        "| --- | --- |",
+        f"| 热扩散系数 α | {th.alpha_mm2_s:.3f} ± {th.alpha_err * 1e6:.3f} mm²/s |",
+        f"| 导热系数 k | {th.k_w_mk:.2f} ± {th.k_err:.2f} W/(m·K) |",
+        f"| 峰值温升 Δθ_peak | {th.dtheta_peak:.3f} °C |",
+        f"| 峰时刻 t_peak | {th.t_peak_s:.4f} s |",
+        f"| 冷态基线 | {th.baseline_c:.3f} °C |",
+        f"| 单位厚度功率 P | {th.P_w_m:,.1f} W/m |",
+        f"| 形状因子 G | {th.G:.4f} |",
+    ]
+    if th.fit.ok:
+        out += [
+            "",
+            "### 整条曲线校验",
+            "",
+            f"- 拟合 α：{th.fit.alpha * 1e6:.3f} mm²/s",
+            f"- RMSE：{th.fit.rmse:.4f} °C（占峰温升 {th.fit.rel_rmse * 100:.1f}%）",
+            f"- 峰时刻：模型 {th.fit.t_peak_model:.3f} s vs 实测 "
+            f"{th.fit.t_peak_data:.3f} s（{th.fit.t_peak_dev * 100:+.0f}%）",
+            f"- 结论：**{'模型可以描述这条曲线' if th.fit.good else '模型与曲线存在系统性偏差'}**",
+        ]
+    out += ["", "### 诊断", ""]
+    out += [f"- {n}" for n in th.notes]
+    return out
+
+
 def config_to_json(cfg: ExperimentConfig, res: AnalysisResult,
-                   unit: str = "C") -> str:
+                   unit: str = "C", thermal=None) -> str:
     """导出的 config.json：配置 + 分析摘要，便于将来「分析」模块直接读取。"""
     payload = {
         "format": "lfa-result/1",
@@ -751,4 +815,47 @@ def config_to_json(cfg: ExperimentConfig, res: AnalysisResult,
         },
         "display": {"temp_unit": unit},
     }
+    if thermal is not None:
+        payload["thermal"] = {
+            "model": "2d-line-source-finite-pulse",
+            "ok": thermal.ok,
+            "reason": thermal.reason,
+            "alpha_mm2_s": thermal.alpha_mm2_s,
+            "alpha_err_mm2_s": thermal.alpha_err * 1e6,
+            "k_w_mk": thermal.k_w_mk,
+            "k_err_w_mk": thermal.k_err,
+            "dtheta_peak_c": thermal.dtheta_peak,
+            "t_peak_s": thermal.t_peak_s,
+            "baseline_c": thermal.baseline_c,
+            "P_w_m": thermal.P_w_m,
+            "G": thermal.G,
+            "fit": {
+                "ok": thermal.fit.ok,
+                "good": thermal.fit.good,
+                "alpha_mm2_s": thermal.fit.alpha * 1e6,
+                "rmse_c": thermal.fit.rmse,
+                "rel_rmse": thermal.fit.rel_rmse,
+                "t_peak_model_s": thermal.fit.t_peak_model,
+                "t_peak_data_s": thermal.fit.t_peak_data,
+                "t_peak_dev": thermal.fit.t_peak_dev,
+            },
+            "notes": list(thermal.notes),
+        }
     return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def compute_thermal(cfg: ExperimentConfig, t: np.ndarray, temp_c: np.ndarray):
+    """按配置调用二维线源模型。异常时返回带原因的失败结果，不抛给界面。"""
+    from . import theory
+    try:
+        return theory.analyze_thermal(
+            t, temp_c,
+            radius_m=cfg.radius_mm / 1000.0,
+            thickness_m=cfg.thickness_mm / 1000.0,
+            t0=cfg.pulse_width_s,
+            laser_power_w=cfg.laser_power_w,
+            absorptivity=cfg.absorptivity)
+    except Exception as exc:                                      # noqa: BLE001
+        r = theory.ThermalResult()
+        r.reason = f"热物性计算异常：{exc}"
+        return r

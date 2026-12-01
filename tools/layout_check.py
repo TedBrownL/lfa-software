@@ -50,8 +50,28 @@ def main() -> int:
     w_left = lay.itemAt(0).widget().width()
     w_cfg = lay.itemAt(1).widget().width()
     print(f"    左栏 {w_left} px，配置栏 {w_cfg} px")
-    check(w_left <= 250 and w_cfg <= 260, "两栏已收窄",
-          f"{w_left} / {w_cfg}")
+    # 不再硬编码"两栏必须多窄"：宽度的约束是**不能截断内容**，
+    # 而曲线仍要占大部分。所以改成查这两件真正的意图。
+    check(w_left + w_cfg < w_win * 0.45, "两栏加起来不超过窗口的 45%",
+          f"{(w_left + w_cfg) / w_win:.1%}")
+
+    from PySide6.QtGui import QFontMetrics
+    from PySide6.QtWidgets import QComboBox, QLabel
+    truncated = []
+    for panel in (lay.itemAt(0).widget(), lay.itemAt(1).widget()):
+        for sp in panel.findChildren(type(win.sp_heat)):
+            le = sp.lineEdit()
+            need = QFontMetrics(le.font()).horizontalAdvance(sp.text()) + 8
+            if need > le.width():
+                truncated.append(f"{sp.text()!r} 需 {need} 实 {le.width()}")
+        for lb in panel.findChildren(QLabel):
+            if (lb.text() and not lb.wordWrap()
+                    and lb.width() < lb.sizeHint().width() - 1):
+                truncated.append(f"标签 {lb.text()[:16]!r}")
+        for cb in panel.findChildren(QComboBox):
+            if cb.width() < cb.sizeHint().width() - 1:
+                truncated.append(f"下拉框 {cb.currentText()[:16]!r}")
+    check(not truncated, "两栏内没有截断的数值/标签", "; ".join(truncated[:3]))
 
     print("[2] 实时横轴：0 s = 时间零点（不是首点）")
     store = TraceStore()

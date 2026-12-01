@@ -21,11 +21,13 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow,
-    QMessageBox, QPushButton, QSizePolicy, QSlider, QVBoxLayout, QWidget,
+    QCheckBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSlider, QVBoxLayout,
+    QWidget,
 )
 
 from . import experiment as ex
+from . import theory
 from .experiment import AnalysisResult, ExperimentConfig
 from .store import envelope
 
@@ -70,8 +72,16 @@ class ResultWindow(QMainWindow):
         self.t = self.t_all[keep]
         self.temp = self.temp_all[keep]
 
+        # 热物性：用**未截取**的全段数据算（截取只影响显示，不该影响
+        # 峰时刻与基线的求解——截窗口是按峰定的，用它算峰会自我实现）。
+        self.thermal = self._compute_thermal()
+
         self._build_ui()
         self._redraw()
+
+    def _compute_thermal(self) -> theory.ThermalResult:
+        """调用二维线源模型。任何异常都不许把窗口打死。"""
+        return ex.compute_thermal(self.cfg, self.t_all, self.temp_all)
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
@@ -101,6 +111,20 @@ class ResultWindow(QMainWindow):
         self.lbl_result.setWordWrap(True)
         f_res.addRow(self.lbl_result)
         pl.addWidget(gb_res)
+
+        # 热物性：由本窗口自己算（不依赖主界面），这样单独打开一个
+        # result zip 也能得到同样的结论。
+        gb_therm = QGroupBox("热物性（二维线源模型）")
+        f_th = QFormLayout(gb_therm)
+        self.lbl_thermal = QLabel("计算中 …")
+        self.lbl_thermal.setWordWrap(True)
+        self.lbl_thermal.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        f_th.addRow(self.lbl_thermal)
+        self.chk_fit = QCheckBox("叠加模型曲线")
+        self.chk_fit.setChecked(True)
+        f_th.addRow(self.chk_fit)
+        pl.addWidget(gb_therm)
 
         # 显示
         gb_view = QGroupBox("显示")
@@ -147,6 +171,9 @@ class ResultWindow(QMainWindow):
         self.plot.setLabel("bottom", "时间 / s（0 = 激光脉冲）")
         self.plot.getPlotItem().setDownsampling(auto=False)
         self._curve = self.plot.plot(pen=pg.mkPen("#c0392b", width=1.4))
+        # 模型预测曲线：叠加在同一张图上，形状对不上时一眼就能看出来。
+        self._fit_curve = self.plot.plot(
+            pen=pg.mkPen("#1f6feb", width=1.2, style=Qt.PenStyle.DashLine))
         self._markers: list = []
         self._bands: list = []
         # 零点竖虚线：横轴 0 = 激光脉冲真正开始的时刻。左侧是开火前的基线。
@@ -161,6 +188,7 @@ class ResultWindow(QMainWindow):
         self.btn_export.clicked.connect(self._export)
         self.sl_smooth.valueChanged.connect(self._on_smooth)
         self.btn_follow.clicked.connect(self._apply_full_view)
+        self.chk_fit.toggled.connect(self._update_fit_curve)
 
     def _fill_side_panels(self) -> None:
         self.lbl_info.setText("\n".join(self.cfg.summary_lines()))
@@ -185,6 +213,38 @@ class ResultWindow(QMainWindow):
                      "", "曲线按完整时间窗口展示，未截取、未标注。"]
             self.lbl_result.setStyleSheet("color:#c0392b;font-weight:600;")
         self.lbl_result.setText("\n".join(lines))
+        self._fill_thermal()
+
+    def _fill_thermal(self) -> None:
+        """把 α、k 与"该不该信"一起显示。
+
+        单独一个数字会骗人：峰点能对上、整条曲线对不上是实测里真实出现过的
+        情况（见 :mod:`lfa.theory` 的模块注释），所以这里总是把诊断信息
+        一并列出，吻合度不佳时整块标红。
+        """
+        r = self.thermal
+        if not r.ok:
+            self.lbl_thermal.setText(f"⚠ 无法计算\n{r.reason}")
+            self.lbl_thermal.setStyleSheet("color:#c0392b;")
+            self.chk_fit.setEnabled(False)
+            self.chk_fit.setChecked(False)
+            return
+
+        lines = [
+            f"热扩散系数 α = {r.alpha_mm2_s:.3f} ± {r.alpha_err * 1e6:.3f} mm²/s",
+            f"导热系数 k = {r.k_w_mk:.2f} ± {r.k_err:.2f} W/(m·K)",
+            f"峰值温升 Δθ = {r.dtheta_peak:.3f} °C @ {r.t_peak_s:.3f} s",
+        ]
+        if r.fit.ok:
+            lines.append(f"曲线拟合 α = {r.fit.alpha * 1e6:.3f} mm²/s，"
+                         f"残差 {r.fit.rel_rmse * 100:.1f}%")
+        lines.append("")
+        lines += ["· " + n for n in r.notes]
+        self.lbl_thermal.setText("\n".join(lines))
+        good = r.fit.ok and r.fit.good
+        self.lbl_thermal.setStyleSheet(
+            "color:#1a7f37;" if good else "color:#b8860b;")
+        self.chk_fit.setEnabled(r.fit.ok)
 
     # ---------------- 绘制 ----------------
     def _redraw(self) -> None:
@@ -200,8 +260,29 @@ class ResultWindow(QMainWindow):
         xs, ys = envelope(self.t, y_disp, width * 2)
         self._curve.setData(xs, ys, connect="finite")
 
+        self._update_fit_curve()
         self._draw_annotations()
         self._apply_full_view()
+
+    def _update_fit_curve(self) -> None:
+        """把拟合出的模型曲线画到同一张图上。
+
+        包围盒不同（模型从 0 开始，实测含零点前基线），所以只画模型在
+        数据时间范围内的部分；幅度直接取拟合的 amp，不再二次缩放——
+        一旦缩放就变成"事后凑"，看不出形状差异。
+        """
+        f = self.thermal.fit
+        if not (self.chk_fit.isChecked() and f.ok and self.t.size > 2):
+            self._fit_curve.setData([], [])
+            return
+        t0 = max(float(self.t[0]), 1e-4)
+        t1 = float(self.t[-1])
+        if t1 <= t0:
+            self._fit_curve.setData([], [])
+            return
+        tt = np.linspace(t0, t1, 1200)
+        yy = theory.theta(tt, f.A, f.t0, f.amp) + self.thermal.baseline_c
+        self._fit_curve.setData(tt, c_to_unit(yy, self.unit), connect="finite")
 
     def _apply_full_view(self) -> None:
         """纵轴按「曲线 + 上方标注区」整体定范围；横轴从数据起点（含基线）起。
@@ -330,7 +411,8 @@ class ResultWindow(QMainWindow):
             out = export_result(
                 path, self.cfg, self.res, self.t_all, self.temp_all,
                 self.unit, self.device_note,
-                smooth_level=self.sl_smooth.value() / 100.0)
+                smooth_level=self.sl_smooth.value() / 100.0,
+                thermal=self.thermal)
         except Exception as exc:                                    # noqa: BLE001
             QMessageBox.critical(self, "导出失败", str(exc))
             return

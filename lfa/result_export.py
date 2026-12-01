@@ -55,7 +55,8 @@ def _csv_bytes(t: np.ndarray, temp_c: np.ndarray,
 def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
                 unit: str, smooth_level: float,
                 cfg: ExperimentConfig | None = None,
-                width: int = 2400, height: int = 1350) -> bytes:
+                width: int = 2400, height: int = 1350,
+                thermal=None) -> bytes:
     """用 matplotlib 离屏渲染标注后的曲线（高清、可直接放进论文）。
 
     为什么不再用 pyqtgraph 的 ImageExporter：它按场景尺寸出图，实测请求
@@ -93,11 +94,27 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     xs, ys = envelope(t, y_disp, width * 2)
     ax.plot(xs, ys, color="#c0392b", linewidth=1.6, label="温升曲线")
 
+    # 模型预测曲线（虚线）：形状对不上时，这张图自己就把问题说清楚了。
+    if thermal is not None and thermal.fit.ok:
+        from . import theory as _th
+        tt = np.linspace(max(float(t[0]), 1e-4), float(t[-1]), 1500)
+        yy = (_th.theta(tt, thermal.fit.A, thermal.fit.t0, thermal.fit.amp)
+              + thermal.baseline_c)
+        if unit == "K":
+            yy = yy + 273.15
+        ax.plot(tt, yy, color="#1f6feb", linewidth=1.4,
+                linestyle=(0, (6, 4)), label="二维线源模型拟合")
+
     n_rows = 0
     if res.ok and res.intervals:
         n_rows = min(len(res.intervals), ex.MAX_BANDS)
 
     lo, hi = float(np.min(ys)), float(np.max(ys))
+    # 模型曲线可能略高于实测（拟合的 amp 是自由的），纵轴要把它也框进去，
+    # 否则虚线会被裁掉一截，看起来像"模型更矮"。
+    if thermal is not None and thermal.fit.ok:
+        hi = max(hi, float(thermal.fit.amp + thermal.baseline_c
+                           + (273.15 if unit == "K" else 0.0)))
     ylo, yhi, rows = ex.band_layout(lo, hi, n_rows)
 
     if res.ok:
@@ -167,6 +184,23 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
         ax.legend(handles, labels, loc="lower right", fontsize=9,
                   frameon=False)
 
+    # 热物性结果写在图内左上角：图与数字一起走，单看图就知道结论。
+    # 放在 axes 坐标（0~1）里，不受数据范围影响。
+    if thermal is not None:
+        if thermal.ok:
+            txt = (f"$\\alpha$ = {thermal.alpha_mm2_s:.3f} ± "
+                   f"{thermal.alpha_err * 1e6:.3f} mm$^2$/s\n"
+                   f"$k$ = {thermal.k_w_mk:.2f} ± {thermal.k_err:.2f} W/(m·K)")
+            if not (thermal.fit.ok and thermal.fit.good):
+                txt += "\n（模型与曲线存在系统性偏差，见结论）"
+            ax.text(0.015, 0.975, txt, transform=ax.transAxes,
+                    ha="left", va="top", fontsize=10.5, color="#1f3b73",
+                    bbox=dict(boxstyle="round,pad=0.45", facecolor="#f2f6ff",
+                              edgecolor="#b9c9e8", linewidth=0.8))
+        else:
+            ax.text(0.015, 0.975, "热物性未能计算", transform=ax.transAxes,
+                    ha="left", va="top", fontsize=10, color="#c0392b")
+
     buf = _io.BytesIO()
     fig.savefig(buf, format="png", dpi=dpi, facecolor="white")
     plt.close(fig)
@@ -175,10 +209,18 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
 
 def export_result(zip_path: str, cfg: ExperimentConfig, res: AnalysisResult,
                   t_all: np.ndarray, temp_all: np.ndarray, unit: str,
-                  device_note: str = "", smooth_level: float = 0.0) -> str:
-    """写 zip，返回实际写入的文件路径。"""
+                  device_note: str = "", smooth_level: float = 0.0,
+                  thermal=None) -> str:
+    """写 zip，返回实际写入的文件路径。
+
+    ``thermal`` 为 :class:`lfa.theory.ThermalResult`；为 None 时由本函数
+    按 ``cfg`` 自行计算（结果窗口与测试脚本都不必事先算一遍）。
+    """
     zip_path = os.path.abspath(zip_path)
     folder = os.path.splitext(os.path.basename(zip_path))[0]
+
+    if thermal is None:
+        thermal = ex.compute_thermal(cfg, t_all, temp_all)
 
     # 只把展示窗口内的数据画进图里；CSV 保留 A→B 全段
     if res.window is not None:
@@ -189,10 +231,11 @@ def export_result(zip_path: str, cfg: ExperimentConfig, res: AnalysisResult,
     if t_show.size < 2:
         t_show, y_show = t_all, temp_all
 
-    png = _render_png(t_show, y_show, res, unit, smooth_level, cfg)
+    png = _render_png(t_show, y_show, res, unit, smooth_level, cfg,
+                      thermal=thermal)
     csv_bytes = _csv_bytes(t_all, temp_all, cfg)
-    json_text = ex.config_to_json(cfg, res, unit)
-    md_text = ex.build_conclusion(cfg, res, unit)
+    json_text = ex.config_to_json(cfg, res, unit, thermal)
+    md_text = ex.build_conclusion(cfg, res, unit, thermal)
     if device_note:
         md_text += f"\n---\n\n采集设备：{device_note}\n"
 
@@ -249,6 +292,8 @@ def load_result(zip_path: str) -> dict:
                 out["csv"] = z.read(n)
             elif base.endswith(".md"):
                 out["md"] = z.read(n).decode("utf-8")
+            elif base == "curve.png":
+                out["png"] = z.read(n)
     return out
 
 

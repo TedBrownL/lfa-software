@@ -18,8 +18,32 @@ from lfa import experiment as ex
 from lfa.experiment import ExperimentConfig
 from lfa.result_export import _render_png
 
-ZIP = sys.argv[1] if len(sys.argv) > 1 else "data/result_20261125_203627.zip"
+ZIP = sys.argv[1] if len(sys.argv) > 1 else None
 OUT = "data/_real_png.png"
+
+
+def _default_zip() -> str:
+    """没指定时自动挑一个能分析成功的 result zip。
+
+    不能简单取最新的：data/ 里会有"开了激光但没采到温升"的失败结果，
+    拿它出图只会得到一条平线，验证不出标注功能。
+    """
+    import glob
+
+    from lfa import experiment as _ex
+
+    cand = sorted(glob.glob(os.path.join("data", "result_*.zip")))
+    if not cand:
+        raise SystemExit("data/ 下没有 result zip，请先用真实数据跑一次实验")
+    for p in reversed(cand):
+        try:
+            t, y, conf = load_zip(p)
+            cfg = ExperimentConfig.from_dict(conf.get("config", conf))
+            if _ex.analyze(t, y, cfg).ok:
+                return p
+        except Exception:                                          # noqa: BLE001
+            continue
+    raise SystemExit("data/ 下的 result 都分析不出温升，先跑一次有效实验")
 
 
 def load_zip(path):
@@ -39,7 +63,7 @@ def load_zip(path):
 
 
 def main():
-    t, y, conf = load_zip(ZIP)
+    t, y, conf = load_zip(ZIP or _default_zip())
     cfg = ExperimentConfig.from_dict(conf.get("config", conf))
     print(f"读入 {t.size:,} 点，{t[0]:.3f} → {t[-1]:.3f} s，材料 {cfg.material}")
 

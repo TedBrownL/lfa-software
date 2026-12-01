@@ -65,21 +65,36 @@ def wait_until(app, fn, timeout=15.0) -> bool:
     return False
 
 
-def fake_temperature(app, win, zero_hint_ns: int, rise_c: float = 2.5) -> None:
-    """按"零点前平坦、零点后指数上升"的模型灌入数据。
+def fake_temperature(app, win, zero_hint_ns: int,
+                     rise_c: float = 2.5) -> None:
+    """按**二维线源模型本身**灌入数据（零点前平坦、零点后按解析式升温）。
 
-    用 store.append_block 直接写，绕过真实采集进程；时间戳用 perf 时钟，
-    与零点同一时间基，因此分析结果与真机一致。
+    早先这里是"0.08 s 内线性升到顶、再按 0.6 s 衰减"的手工形状，峰几乎
+    贴着脉宽末尾（t_peak ≈ 0.11 s vs t₀ = 0.1 s）——那落在 α 反解的病态区，
+    会被（正确地）拒绝。合成数据必须符合待检验的模型，否则测的就不是流程。
+
+    取 r=10 mm、α=2e-5 m²/s、t₀=0.1 s：峰在 1.30 s（比值 13 倍，远离病态区），
+    6 s 的数据窗足够包住峰与衰减段。
     """
+    from lfa.theory import peak_gain, peak_time, theta
+
     fs = 6500.0
     dur_pre = 0.5
-    dur_post = 3.0
+    dur_post = 6.0
     n = int((dur_pre + dur_post) * fs)
     t = np.arange(n) / fs - dur_pre
-    # 脉冲在 0 s 开始，持续 0.1 s；温升按曝光累积 + 指数衰减近似
+
     y = np.full(n, 25.0, dtype=np.float64)
-    m = t >= 0.0
-    y[m] += rise_c * np.minimum(1.0, (t[m]) / 0.08) * np.exp(-(t[m]) / 0.6)
+    if rise_c > 0:
+        # shape() 在峰处只有 G≈0.03，所以 amp 必须按"想要的峰值温升"反推，
+        # 否则曲线只有几十 mK，会被 MIN_RISE_C 判成"实验未开始"。
+        # A = r²/(4α) = (0.01)²/(4×2e-5) = 1.25；shape() 对 t≤0 返回 0，
+        # 零点之前的温度严格是基线，不需要减偏置。
+        A, t0 = 1.25, 0.1
+        t_pk = peak_time(0.01, 2e-5, t0)
+        amp = rise_c / peak_gain(A, t_pk, t0)
+        y += theta(t, A=A, t0=t0, amp=amp)
+
     rng = np.random.default_rng(3)
     y += rng.normal(0, 0.02, n)
 
@@ -239,6 +254,22 @@ def main() -> int:
               f"±{rw.cfg.trigger_uncertainty_ms:.2f} ms")
         check(rw.cfg.trigger_ok, "配置里记了脉冲确认执行")
 
+        print("\n[5b] 热物性（二维线源模型）随整条流程走通")
+        th = rw.thermal
+        print(f"    α={th.alpha_mm2_s:.3f} mm²/s  k={th.k_w_mk:.2f} W/(m·K)"
+              f"  ok={th.ok}  {th.reason}")
+        # 合成数据就是按 α=2e-5 m²/s 造的，模型应当把它复原
+        check(th.ok, "由本次实验数据算出了 α 与 k", th.reason[:70])
+        if th.ok:
+            check(abs(th.alpha_mm2_s - 20.0) / 20.0 < 0.10,
+                  "α 复原到合成真值 20 mm²/s（误差 <10%）",
+                  f"{th.alpha_mm2_s:.3f} mm²/s")
+            check(th.fit.ok and th.fit.good,
+                  "整条曲线拟合判定为吻合",
+                  f"rel_rmse={th.fit.rel_rmse:.1%}")
+            check("热扩散系数" in rw.lbl_thermal.text(), "左栏显示了 α")
+            check("导热系数" in rw.lbl_thermal.text(), "左栏显示了 k")
+
         print("\n[6] 导出 zip")
         out = os.path.join(tempfile.gettempdir(), "lfa_flow_check.zip")
         from lfa.result_export import export_result
@@ -254,6 +285,8 @@ def main() -> int:
         check("电磁铁通电时刻" in text, "结论说明了零点的物理含义")
         check("不确定度" in text, "结论给出了零点精度")
         check("零点前基线" in text, "结论如实记录了预采集基线")
+        check("## 热物性（二维线源模型）" in text,
+              "结论里含热物性一节（含公式）")
         os.remove(out)
 
     print("\n[7] 脉冲被拒绝时不得产生假结果")

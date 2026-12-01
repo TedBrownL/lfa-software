@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (
 
 from .acquisition import AcquisitionConfig, AcquisitionController
 from .experiment import (
-    DEFAULT_DENSITY, DEFAULT_SPECIFIC_HEAT, PRESETS, ExperimentConfig, analyze,
+    DEFAULT_DENSITY, DEFAULT_SPECIFIC_HEAT, DEFAULT_THICKNESS_MM, PRESETS,
+    ExperimentConfig, analyze,
 )
 from .export import ExportMeta, export_csv
 from .optris import DeviceInfo
@@ -100,8 +101,13 @@ class MainWindow(QMainWindow):
         self._clock_timer.start()
 
         # 启动后自动读取一次设备设置并常显（延迟到事件循环启动之后执行，
-        # 避免在构造函数里阻塞窗口显示）
-        QTimer.singleShot(0, lambda: self.refresh_device_settings(auto=True))
+        # 避免在构造函数里阻塞窗口显示）；同时补填两栏的串口列表——
+        # _build_ui 期间实验栏还不存在，只能等 UI 全部建好再填。
+        QTimer.singleShot(0, self._initial_device_sync)
+
+    def _initial_device_sync(self) -> None:
+        self._fill_ports()
+        self.refresh_device_settings(auto=True)
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
@@ -111,10 +117,10 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(8, 8, 8, 8)
 
         # 左栏 1：仪器与采集控制。
-        # 宽 236：够放下"平均 1 ms　智能 关　保持 关"这类状态行，
-        # 又不像旧版 300 px 那样白占曲线的地方。
+        # 宽 260：够放下"--:--:--.---"这种 17px 等宽的墙钟时间（需要约 204 px
+        # 再加标签 48 px），也够放"平均 1 ms　智能 关　保持 关"这类状态行。
         panel = QWidget()
-        panel.setFixedWidth(236)
+        panel.setFixedWidth(260)
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(0, 0, 0, 0)
 
@@ -122,8 +128,15 @@ class MainWindow(QMainWindow):
         gb_dev = QGroupBox("测温仪")
         f_dev = QFormLayout(gb_dev)
         self.cb_port = QComboBox()
-        self._fill_ports()
-        self.btn_rescan = QPushButton("刷新串口")
+        # 这里**不能**调用 _fill_ports()：实验栏（cb_trig_port）此时还没建出来，
+        # 该函数会直接 return，之后再没有人填电磁铁下拉框——真机上表现为
+        # 「串口列表是空的、连不上电磁铁」。改用 singleShot(0) 在事件循环
+        # 启动后统一填一次，那时两栏都已存在。
+        self.btn_rescan = QPushButton("↻")
+        self.btn_rescan.setFixedWidth(30)
+        self.btn_rescan.setToolTip(
+            "重新扫描串口，并重新读取测温仪的信号处理设置。\n"
+            "插拔设备后点这里。")
         port_row = QHBoxLayout()
         port_row.addWidget(self.cb_port, 1)
         port_row.addWidget(self.btn_rescan)
@@ -248,6 +261,10 @@ class MainWindow(QMainWindow):
             w.setFont(mono)
         self.lbl_clock.setStyleSheet("font-size: 17px; font-weight: 600;")
         self.lbl_temp.setStyleSheet("font-size: 26px; font-weight: 700; color:#c0392b;")
+        # 这一组的标签压在时间数字的左边，时间本身 17px 等宽已经要 194 px，
+        # 再加 48 px 标签就放不进 260 px 的栏——把标签放到数值上方更省宽。
+        f_now.setRowWrapPolicy(
+            QFormLayout.RowWrapPolicy.WrapLongRows)
         f_now.addRow("墙钟时间", self.lbl_clock)
         f_now.addRow("温度", self.lbl_temp)
         f_now.addRow("采样率", self.lbl_rate)
@@ -277,8 +294,10 @@ class MainWindow(QMainWindow):
 
     def _build_experiment_panel(self) -> QWidget:
         """实验配置栏：一次实验的描述信息，以及开始/结束按钮。"""
+        # 宽 318：实测最宽的一行是"500.0 J/(kg·K)"（176 px 文本 + 输入框内边
+        # 距 + 左侧标签），248 px 时被截成"500.0 J/(k"，看不出单位。
         panel = QWidget()
-        panel.setFixedWidth(248)
+        panel.setFixedWidth(318)
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(0, 0, 0, 0)
 
@@ -329,7 +348,23 @@ class MainWindow(QMainWindow):
         f.addRow("样品密度", self.sp_density)
 
         self.sp_radius = _dspin(0.1, 1000.0, 10.0, 1.0, " mm")
+        self.sp_radius.setToolTip(
+            "红外测温点离激光光斑中心的距离 r。\n"
+            "二维线源模型里 α ∝ r²，这个值错了 α 会平方级地错。")
         f.addRow("测温半径", self.sp_radius)
+
+        self.sp_thick = _dspin(0.01, 200.0, DEFAULT_THICKNESS_MM, 0.1, " mm")
+        self.sp_thick.setToolTip(
+            "样品厚度。模型把激光功率折算成「单位厚度」的功率 P=功率×吸收率/厚度，\n"
+            "所以 k 与厚度成反比。")
+        f.addRow("样品厚度", self.sp_thick)
+
+        self.sp_abs = _dspin(0.0, 1.0, 1.0, 0.05, "")
+        self.sp_abs.setDecimals(3)
+        self.sp_abs.setToolTip(
+            "样品表面对 1064 nm 的吸收率（0~1）。抛光金属远小于 1，\n"
+            "它是 k 绝对值最大的不确定来源。")
+        f.addRow("表面吸收率", self.sp_abs)
         pl.addWidget(gb_cfg)
 
         gb_run = QGroupBox("实验控制")
@@ -386,9 +421,18 @@ class MainWindow(QMainWindow):
 
         cur = self.cb_port.currentData()
         self.cb_port.clear()
+        # 测温仪 VID 0x3235 排在最前：COM9 是电磁铁的 CH340，两个口都列出来
+        # （宁可选错也不让设备选不到），但默认选中测温仪那一个。
+        ports.sort(key=lambda p: (p.vid != 0x3235, p.device))
         for p in ports:
-            self.cb_port.addItem(f"{p.device} — {(p.description or '').strip()}",
-                                 p.device)
+            # 只显示端口号：完整描述（"USB 串行设备"）会把这个下拉框撑到
+            # 截断，而它旁边还有一个「刷新串口」按钮，横向空间有限。
+            # 完整描述放进条目提示里，悬停可见。
+            self.cb_port.addItem(p.device, p.device)
+            self.cb_port.setItemData(
+                self.cb_port.count() - 1,
+                f"{p.device} — {(p.description or '').strip()}\n{p.hwid or ''}",
+                Qt.ItemDataRole.ToolTipRole)
         if cur:
             idx = self.cb_port.findData(cur)
             if idx >= 0:
@@ -402,8 +446,7 @@ class MainWindow(QMainWindow):
         self.cb_trig_port.clear()
         for p in ports:
             if p.vid == 0x1A86:
-                self.cb_trig_port.addItem(
-                    f"{p.device} — {(p.description or '').strip()}", p.device)
+                self.cb_trig_port.addItem(p.device, p.device)
         if cur_t:
             idx = self.cb_trig_port.findData(cur_t)
             if idx >= 0:
@@ -712,6 +755,8 @@ class MainWindow(QMainWindow):
             specific_heat=float(self.sp_heat.value()),
             density=float(self.sp_density.value()),
             radius_mm=float(self.sp_radius.value()),
+            thickness_mm=float(self.sp_thick.value()),
+            absorptivity=float(self.sp_abs.value()),
         )
 
     def _start_experiment(self) -> None:
