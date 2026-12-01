@@ -107,6 +107,8 @@ class SolenoidLink:
 
         self.last_result = FireResult()
         self.result_seq = 0              # 每产生一个新结果 +1，界面据此判断"新的"
+        #: connecting 的起始时刻，用于超时兜底（见 :meth:`stuck_seconds`）
+        self._connecting_since = 0.0
         #: 开火序号。界面在 fire_async 后只认"这一次"的结果，
         #: 后台线程开工前的 last_result 属于上一轮，不能当成本次结论。
         self._fire_token = 0
@@ -120,6 +122,18 @@ class SolenoidLink:
     @property
     def ready(self) -> bool:
         return self.state == "ready" and not self.busy
+
+    @property
+    def stuck_seconds(self) -> float:
+        """connecting 已经持续了多少秒（不在 connecting 时为 0）。
+
+        界面上用它做兜底提示：正常情况下连接 <5 s（打开 20 ms + 板子复位
+        1.6 s + 7 次 PING 校准 ~0.1 s）。超过 15 s 还没结果，说明后台线程
+        已经卡死，与其让用户瞪着「正在打开」不如明说。
+        """
+        if self.state != "connecting" or not self._connecting_since:
+            return 0.0
+        return time.perf_counter() - self._connecting_since
 
     def snapshot(self) -> dict:
         """给界面用的状态快照（只读，不加锁做复杂计算）。"""
@@ -174,9 +188,20 @@ class SolenoidLink:
     def open_async(self, port: str) -> bool:
         if self.state == "ready":
             return False
+        if self.busy:
+            # 不能先置 connecting 再 spawn：spawn 失败（正忙）时没有线程
+            # 会把状态推进下去，界面就会永久停在「正在打开 COMx …」，
+            # 按钮也一直是灰的——这是一条真实的死路，必须提前挡住。
+            self.message = "上一条命令还在执行，请稍候再连接"
+            return False
         self.state = "connecting"
         self.message = f"正在打开 {port} …"
-        return self._spawn("open", self._do_open, port)
+        self._connecting_since = time.perf_counter()
+        if not self._spawn("open", self._do_open, port):
+            self.state = "error"
+            self.message = "连接任务未能启动（链路忙）"
+            return False
+        return True
 
     def _do_open(self, port: str) -> None:
         import serial
@@ -257,6 +282,13 @@ class SolenoidLink:
             self._ser = None
             self.state = "disconnected"
             self.message = "未连接"
+            # 如果后台线程卡在"打开/握手"里永远不返回，busy 会一直是 True，
+            # 之后任何重连都会被 _spawn 挡掉。这里主动清掉，让用户点
+            # 「重试连接」真的能再试一次（那条僵尸线程已无法回收，
+            # 但它持有的旧句柄已被本方法关闭，不会再碰新连接）。
+            self.busy = False
+            self._busy_kind = ""
+        self._connecting_since = 0.0
         if ser is not None:
             try:
                 ser.write(b"RETRACT\n")

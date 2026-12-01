@@ -66,6 +66,10 @@ class MainWindow(QMainWindow):
 
         # ---- 激光触发（电磁铁）----
         self.trig = SolenoidLink()
+        #: 上一次已经画到界面上的触发状态签名，用来"只在变化时重绘"
+        self._trig_shown: tuple | None = None
+        #: 上一次画到界面上的连接耗时（秒），用于连接中每秒刷新计数
+        self._trig_secs_shown = 0.0
         #: 实验状态机：idle → arming（等预采集）→ firing（已开火，等回报）→ running
         self._exp_phase = "idle"
         self._arm_deadline = 0.0          # perf_counter 时刻，到点开火
@@ -466,17 +470,34 @@ class MainWindow(QMainWindow):
             self.trig.close()
             self._render_trigger()
             return
+        # 卡在 connecting（后台线程没回应）时点按钮 = 强制重来：
+        # 先关掉旧串口，让状态回到 disconnected，再走正常连接流程。
+        if self.trig.state == "connecting" and self.trig.stuck_seconds > 0:
+            self.trig.close()
+            self._render_trigger()
+            self.statusBar().showMessage("已放弃上一次连接，正在重试 …")
         port = self.cb_trig_port.currentData()
         if not port:
             QMessageBox.warning(
                 self, "没有串口",
                 "没有找到 CH340 串口。请确认 UNO 已插好，然后点「刷新」。")
             return
-        self.trig.open_async(port)
-        self.btn_trig_connect.setEnabled(False)
+        if not self.trig.open_async(port):
+            # 没起来就别把按钮锁上：否则用户点一次就永久卡在灰按钮上
+            self._render_trigger()
+            self.statusBar().showMessage(self.trig.message or "连接未启动")
+            return
         self._render_trigger()
 
     def _render_trigger(self) -> None:
+        """把触发链路的状态搬到界面上。**每个状态都必须重新启用按钮**。
+
+        曾经的坑：只把 ready / error 两个分支写全，connecting 分支没有
+        `setEnabled(True)`。连接是在后台线程里做的，线程结束时状态直接从
+        "connecting" 变成 "ready"——而 `_on_refresh` 又只在 busy 或
+        connecting 时才刷新界面，于是同一个 16 ms 里状态已经是 ready、
+        界面却永远停在「正在打开 COM9 …」，按钮也一直灰着。
+        """
         st = self.trig.snapshot()
         state = st["state"]
         if state == "ready":
@@ -485,21 +506,32 @@ class MainWindow(QMainWindow):
                 f"零点精度 ±{st['uncertainty_ms']:.2f} ms")
             self.lbl_trig.setStyleSheet("color:#1a7f37;font-weight:600;")
             self.btn_trig_connect.setText("断开")
-            self.btn_trig_connect.setEnabled(True)
         elif state == "connecting":
-            self.lbl_trig.setText(st["message"])
+            secs = self.trig.stuck_seconds
+            if secs > 15.0:
+                self.lbl_trig.setText(
+                    f"⚠ 连接卡住 {secs:.0f} s，后台没有回应。\n"
+                    "点「重试连接」会重开一次串口；仍不行请拔插 USB。")
+                self.lbl_trig.setStyleSheet(
+                    "color:#c0392b;font-weight:600;")
+                self.btn_trig_connect.setText("重试连接")
+                self.btn_trig_connect.setEnabled(True)
+                return
+            self.lbl_trig.setText(
+                f"{st['message']}\n{secs:.1f} s（正常 <5 s）")
             self.lbl_trig.setStyleSheet("color:#b8860b;font-weight:600;")
-            self.btn_trig_connect.setText("连接电磁铁")
+            self.btn_trig_connect.setText("连接中…")
         elif state == "error":
             self.lbl_trig.setText("⚠ " + st["message"])
             self.lbl_trig.setStyleSheet("color:#c0392b;font-weight:600;")
             self.btn_trig_connect.setText("重新连接")
-            self.btn_trig_connect.setEnabled(True)
         else:
             self.lbl_trig.setText("未连接")
             self.lbl_trig.setStyleSheet("")
             self.btn_trig_connect.setText("连接电磁铁")
-            self.btn_trig_connect.setEnabled(True)
+        # 只有"真正在连"的时候才禁用按钮；其余任何状态都必须可点，
+        # 否则一次超时就把用户锁死在这个界面上。
+        self.btn_trig_connect.setEnabled(state != "connecting")
 
     # ---------------- 信号 ----------------
     def _connect(self) -> None:
@@ -1112,9 +1144,23 @@ class MainWindow(QMainWindow):
             self.plot.refresh()
             self._dirty = False
         self._update_readouts()
-        # 触发链路在后台线程里连接/开火，这里顺手把状态搬到界面上
-        if self.trig.busy or self.trig.state == "connecting":
+        # 触发链路在后台线程里连接/开火，这里顺手把状态搬到界面上。
+        # 判据是"状态变了就刷一次"，不能写成 busy 或 state=="connecting"：
+        # 后台线程结束时状态直接跳到 ready，那个条件随即不再成立，
+        # 界面就永远停在「正在打开 COM9 …」（实测必现）。
+        st = self.trig.snapshot()
+        sig = (st["state"], st["busy"], round(float(st["rtt_ms"]), 3),
+               st["port"], st["message"])
+        if sig != self._trig_shown:
+            self._trig_shown = sig
             self._render_trigger()
+        elif st["state"] == "connecting":
+            # 连接中签名不变，但秒数要继续走（否则 15 s 超时提示永远不会
+            # 出现：签名一样就不重绘，界面永远停在"0.0 s"）。一秒刷一次够用。
+            secs = self.trig.stuck_seconds
+            if secs - self._trig_secs_shown >= 1.0:
+                self._trig_secs_shown = secs
+                self._render_trigger()
         if self._exp_phase == "firing":
             self._poll_fire_result()
 
