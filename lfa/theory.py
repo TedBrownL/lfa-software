@@ -90,11 +90,21 @@ def _e1(z):
     return exp1(np.maximum(z, 1e-300))
 
 
-def shape(t, A: float, t0: float) -> np.ndarray:
+def shape(t, A: float, t0: float, t_rise: float = 0.0) -> np.ndarray:
     """无量纲形状因子：E₁(A/t) − E₁(A/(t−t₀))·Θ(t−t₀)。
 
     乘上 ``P/(4πk)`` 就是温升。抽出来是因为拟合时它只与 A、t₀ 有关，
     幅度是另一个线性参数（可分离，拟合更稳）。
+
+    ``t_rise``：**机械遮挡的通光过渡时间**。挡片不是瞬间移开的，中间必然
+    经过"挡一半光斑"的时刻，那段时间的实际功率是斜坡而不是阶跃。这里用
+    "功率在 t_rise 内线性上升"等效，于是形状因子是上式的滑动平均：
+
+        shape_rise(t) = (1/t_rise)·∫_{t−t_rise}^{t} shape_0(τ) dτ
+
+    为什么不能忽略：挡片走完全程约几毫秒到几十毫秒，而 t₀ 只有 100 ms。
+    若过渡占 t₀ 的 20%，相当于实际脉宽偏短且起始沿变缓——α 由峰时刻定，
+    起始沿变缓会把峰往后推，直接变成 α 的系统偏差。
     """
     t = np.asarray(t, dtype=np.float64)
     out = np.zeros_like(t)
@@ -102,46 +112,127 @@ def shape(t, A: float, t0: float) -> np.ndarray:
     out[m] = _e1(A / t[m])
     m2 = t > t0
     out[m2] -= _e1(A / (t[m2] - t0))
+
+    if t_rise > 0:
+        if t.size > 50 and np.all(np.diff(t) > 0):
+            # 密集且递增：累积梯形积分，O(n)，6 万点也很快
+            dt = np.diff(t)
+            cum = np.concatenate(
+                ([0.0], np.cumsum(0.5 * (out[1:] + out[:-1]) * dt)))
+            left = np.interp(t - t_rise, t, cum)
+            total = cum - left
+            out = total / t_rise
+        else:
+            # 稀疏/单点（peak_gain 就只传一个 t_peak）：逐点求积，
+            # 否则累积积分的横坐标退化成一点，结果全成 0。
+            out = np.array([
+                _rise_mean(float(x), A, t0, t_rise) for x in t
+            ])
     return out
 
 
-def theta(t, A: float, t0: float, amp: float) -> np.ndarray:
+def _rise_mean(tq: float, A: float, t0: float, t_rise: float,
+               n: int = 400) -> float:
+    """单点求 (1/t_rise)·∫_{tq−t_rise}^{tq} shape_0(τ)dτ（功率线性上升的等效）。"""
+    tau = np.linspace(0.0, t_rise, n)
+    v = np.zeros(n)
+    m = (tq - tau) > 0
+    v[m] = _e1(A / (tq - tau[m]))
+    m2 = (tq - tau) > t0
+    v[m2] -= _e1(A / (tq - tau[m2] - t0))
+    return float(np.trapezoid(v, tau) / t_rise)
+
+
+def theta(t, A: float, t0: float, amp: float,
+          t_rise: float = 0.0) -> np.ndarray:
     """温升 Δθ(t) = amp · shape(t)，amp = P/(4πk)。"""
-    return amp * shape(t, A, t0)
+    return amp * shape(t, A, t0, t_rise)
 
 
-def peak_time(r: float, alpha: float, t0: float) -> float:
-    """由 α 正算峰时刻（数值求根）。t→t₀⁺ 时 f→−∞，t→∞ 时 f→0⁺，中间单调。"""
+def peak_time(r: float, alpha: float, t0: float,
+              t_rise: float = 0.0) -> float:
+    """由 α 正算峰时刻。
+
+    ``t_rise=0``：解析式数值求根（t→t₀⁺ 时 f→−∞，t→∞ 时 f→0⁺，中间单调）。
+    ``t_rise>0``：解析式不再成立（过渡是滑动平均，求导没有闭式），改为
+    直接在形状因子上找极大——粗网格定位后黄金分割细化。只在需要时才走
+    这条路，因为调用次数很少（每次分析两三次）。
+    """
     A = r * r / (4.0 * alpha)
-    f = lambda t: np.log(t / (t - t0)) - A * t0 / (t * (t - t0))   # noqa: E731
-    lo, hi = t0 * (1.0 + 1e-9), max(1e3 * t0, 1e3)
-    for _ in range(300):
-        mid = 0.5 * (lo + hi)
-        if f(mid) < 0:
-            lo = mid
+    if t_rise <= 0:
+        f = lambda t: np.log(t / (t - t0)) - A * t0 / (t * (t - t0))  # noqa: E731
+        lo, hi = t0 * (1.0 + 1e-9), max(1e3 * t0, 1e3)
+        for _ in range(300):
+            mid = 0.5 * (lo + hi)
+            if f(mid) < 0:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    # 过渡会把峰往后推约 t_rise/2，搜索上界按"扩散时间 + 过渡"给足
+    hi_t = max(4.0 * A, 50.0 * t0) + t0 + 4.0 * t_rise
+    grid = np.linspace(t0 * (1.0 + 1e-6), hi_t, 600)
+    vals = shape(grid, A, t0, t_rise)
+    i = int(np.argmax(vals))
+    lo = float(grid[max(0, i - 1)])
+    hi = float(grid[min(grid.size - 1, i + 1)])
+    # 黄金分割：单峰区间内收敛
+    g = 0.6180339887
+    for _ in range(120):
+        m1 = hi - g * (hi - lo)
+        m2 = lo + g * (hi - lo)
+        if float(shape(np.array([m1]), A, t0, t_rise)[0]) < \
+                float(shape(np.array([m2]), A, t0, t_rise)[0]):
+            lo = m1
         else:
-            hi = mid
+            hi = m2
+        if hi - lo < 1e-9:
+            break
     return 0.5 * (lo + hi)
 
 
-def alpha_from_tpeak(r: float, t_peak: float, t0: float) -> tuple[float, float]:
-    """由峰时刻反解 (α, A)。见模块文档里的闭式表达。"""
+def alpha_from_tpeak(r: float, t_peak: float, t0: float,
+                     t_rise: float = 0.0) -> tuple[float, float]:
+    """由峰时刻反解 (α, A)。见模块文档里的闭式表达。
+
+    ``t_rise>0`` 时闭式不再成立（它假设阶跃加热），改为对 A 二分：峰时刻
+    随 A 单调增，所以二分稳定。若不做这一步，有过渡的数据会被**系统性地**
+    解出偏低的 α（实测 r=2 mm、50 ms 过渡时偏低 11%），而且从结果里看不出
+    来——这正是它必须修的原因。
+    """
     if not (t_peak > t0 > 0):
         raise ValueError(f"峰时刻 {t_peak} 必须大于脉宽 {t0}")
-    u = t0 / t_peak
-    A = t_peak * (1.0 - u) * (-np.log1p(-u)) / u
+    if t_rise <= 0:
+        u = t0 / t_peak
+        A = t_peak * (1.0 - u) * (-np.log1p(-u)) / u
+        return r * r / (4.0 * A), A
+
+    lo, hi = 1e-6, 1e6
+    for _ in range(200):
+        mid = np.sqrt(lo * hi)          # A 跨数个量级，用几何中点
+        tp = peak_time(r, r * r / (4.0 * mid), t0, t_rise)
+        if tp < t_peak:
+            lo = mid
+        else:
+            hi = mid
+        if hi / lo < 1.0 + 1e-9:
+            break
+    A = float(np.sqrt(lo * hi))
     return r * r / (4.0 * A), A
 
 
-def peak_gain(A: float, t_peak: float, t0: float) -> float:
+def peak_gain(A: float, t_peak: float, t0: float,
+              t_rise: float = 0.0) -> float:
     """G = 峰时刻的无量纲形状因子，用于由幅度反解 k。"""
-    return float(shape(np.array([t_peak]), A, t0)[0])
+    return float(shape(np.array([t_peak]), A, t0, t_rise)[0])
 
 
 def k_from_peak(P: float, dtheta_peak: float, A: float,
-                t_peak: float, t0: float) -> tuple[float, float]:
+                t_peak: float, t0: float,
+                t_rise: float = 0.0) -> tuple[float, float]:
     """由峰值温升反解 (k, G)。``P`` 为单位厚度吸收功率 W/m。"""
-    G = peak_gain(A, t_peak, t0)
+    G = peak_gain(A, t_peak, t0, t_rise)
     if G <= 0 or dtheta_peak <= 0:
         return float("nan"), G
     return P * G / (4.0 * np.pi * dtheta_peak), G
@@ -203,6 +294,8 @@ class CurveFit:
     t_peak_data: float = 0.0
     t_peak_dev: float = 0.0     # 相对偏差
     n_points: int = 0
+    #: 拟合时固定使用的遮挡过渡时间（s），只作记录，不参与优化
+    t_rise: float = 0.0
     #: 拟合得到的 k（需要 P；P 未知时为 nan）
     k: float = 0.0
 
@@ -227,6 +320,7 @@ class ThermalResult:
     absorptivity: float = 1.0
     dtheta_peak: float = 0.0
     t_peak_s: float = 0.0
+    t_rise_s: float = 0.0           # 遮挡过渡时间（0 = 阶跃）
     baseline_c: float = 0.0
     noise_c: float = 0.0            # 单点噪声 σ（°C）
     snr: float = 0.0                # 峰值温升相当于多少倍噪声
@@ -237,6 +331,12 @@ class ThermalResult:
     P_w_m: float = 0.0               # 单位厚度吸收功率
     G: float = 0.0
     alpha_err: float = 0.0
+    #: 峰顶平台本身带来的 α 不确定度（m²/s）。峰顶是平的，locate_peak
+    #: 给的只是平台里的一点，α ∝ 1/t_peak 对这一点很敏感；这个分量
+    #: 无法靠多采数据降低，只能靠加大测温半径/降低峰顶平坦度。
+    alpha_plateau_err: float = 0.0
+    #: 峰顶平台的时间范围 (t_lo, t_hi)，温度在峰值 2% 以内的那段
+    t_plateau: tuple[float, float] = (0.0, 0.0)
     k_err: float = 0.0
     fit: CurveFit = field(default_factory=CurveFit)
     notes: list[str] = field(default_factory=list)
@@ -245,6 +345,51 @@ class ThermalResult:
 # --------------------------------------------------------------------------
 # 主入口
 # --------------------------------------------------------------------------
+
+def peak_plateau(t: np.ndarray, d: np.ndarray, t_peak: float,
+                 dtheta_peak: float, sigma: float = 0.0,
+                 half_frac: float = 0.02) -> tuple[float, float]:
+    """峰顶"平台"的时间跨度：温度落在峰值附近（不低于最低门槛）的那段。
+
+    为什么需要它：二维线源的峰顶非常平——峰附近温度对时间的二阶导很小，
+    实测里出现过 6.5 s 到 12 s 全落在同一个 0.1 °C 量化台阶上的情况。
+    这时 ``locate_peak`` 给出的那一个时刻其实只是平台里随机的一点，
+    而 α ∝ 1/t_peak 直接线性地依赖它：
+
+        实测 t_peak 在 8.0…11.0 s 之间，α 就在 2.9…2.1 mm²/s 之间。
+
+    也就是说 **α 的真实不确定度由平台宽度决定，不是由噪声决定**。
+
+    门槛怎么取：``dtheta_peak·(1−half_frac)`` 与 ``dtheta_peak − 0.5σ``
+    取**更宽松**的那个（即离峰顶更远的边界）。只用百分比不行——实测
+    峰 1.06 °C、量化台阶 0.1 °C（= 9.5%），2% 的门槛根本找不到平台，
+    会报出"平台宽度为 0"这种明显不实的结论。噪声项保证阈值不严于
+    数据本身的分辨力。
+
+    返回 ``(t_lo, t_hi)``，平台左右边界；无平台时返回 (t_peak, t_peak)。
+    """
+    thr = dtheta_peak * (1.0 - half_frac)
+    if sigma > 0:
+        thr = min(thr, dtheta_peak - 0.5 * sigma)
+    # 先把曲线平滑再判边界：σ 与阈值只差几个百分点，逐点判会被噪声
+    # 立刻打断（实测峰 1.06 °C、σ=0.105 °C，阈值比峰低 5%，噪声一步就
+    # 掉下去）。平滑窗取采样点数的 0.5%，约等于 100 ms 量级。
+    from .experiment import boxcar
+    w = max(3, int(d.size * 0.005))
+    ds = boxcar(np.asarray(d, dtype=np.float64), w)
+    m = ds >= thr
+    if m.sum() < 3:
+        return t_peak, t_peak
+    # 只保留峰附近连续的一段，避免把别处的异常值算进来
+    i = int(np.argmin(np.abs(t - t_peak)))
+    lo = i
+    while lo > 0 and m[lo - 1]:
+        lo -= 1
+    hi = i
+    while hi < m.size - 1 and m[hi + 1]:
+        hi += 1
+    return float(t[lo]), float(t[hi])
+
 
 def _noise_sigma(d: np.ndarray) -> float:
     """单点噪声 σ，用一阶差分的 MAD 估（复用 :mod:`lfa.experiment` 的实现）。
@@ -319,11 +464,17 @@ def locate_peak(t: np.ndarray, d: np.ndarray,
 
 
 def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
-              t0: float, baseline: float) -> CurveFit:
+              t0: float, baseline: float,
+              t_rise: float = 0.0) -> CurveFit:
     """把整条（零点后的）曲线拟合成二维线源模型。
 
     拟合顺序有讲究：先用峰值点给出 A 的初值（解析反解），再放开 A、t₀、amp。
     直接给常数初值在 t_peak 跨度大的数据上容易落到局部极小。
+
+    ``t_rise`` 按配置**固定**参与拟合，不作为自由参数。原因：遮挡过渡时间
+    与 A、amp 在峰高上是退化的（过渡长 → 峰低，amp 正好可以补偿），放开它
+    会让拟合在"过渡长一点、幅度大一点"和"过渡短、幅度小"之间自由滑动，
+    把系统偏差吸收进参数里，诊断就失效了。
     """
     cf = CurveFit()
     d = np.asarray(y, dtype=np.float64) - baseline
@@ -337,7 +488,7 @@ def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
     cf.n_points = int(tf.size)
 
     try:
-        a0, _ = alpha_from_tpeak(radius_m, cf.t_peak_data, t0)
+        a0, _ = alpha_from_tpeak(radius_m, cf.t_peak_data, t0, t_rise)
         A0 = radius_m ** 2 / (4.0 * a0)
     except ValueError:
         A0 = max(cf.t_peak_data, 1e-3)
@@ -345,22 +496,24 @@ def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
     p0 = [A0, t0, float(np.max(yf) * 1.3)]
     bounds = ([1e-4, t0 * 0.5, 0.0], [1e5, t0 * 1.5, np.inf])
     try:
-        popt, _ = curve_fit(lambda tt, A, t0f, amp: theta(tt, A, t0f, amp),
-                            tf, yf, p0=p0, bounds=bounds, maxfev=40000)
+        popt, _ = curve_fit(
+            lambda tt, A, t0f, amp: theta(tt, A, t0f, amp, t_rise),
+            tf, yf, p0=p0, bounds=bounds, maxfev=40000)
     except Exception as exc:                                      # noqa: BLE001
         cf.reason = f"拟合失败：{exc}"
         return cf
 
     A, t0f, amp = (float(v) for v in popt)
-    res = yf - theta(tf, A, t0f, amp)
+    res = yf - theta(tf, A, t0f, amp, t_rise)
     cf.ok = True
     cf.A = A
     cf.t0 = t0f
     cf.amp = amp
+    cf.t_rise = t_rise
     cf.alpha = radius_m ** 2 / (4.0 * A)
     cf.rmse = float(np.sqrt(np.mean(res ** 2)))
     cf.rel_rmse = cf.rmse / max(float(np.max(yf)), 1e-9)
-    cf.t_peak_model = peak_time(radius_m, cf.alpha, t0f)
+    cf.t_peak_model = peak_time(radius_m, cf.alpha, t0f, t_rise)
     cf.t_peak_dev = (cf.t_peak_model - cf.t_peak_data) / cf.t_peak_data
     return cf
 
@@ -369,6 +522,7 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
                     radius_m: float, thickness_m: float,
                     t0: float, laser_power_w: float,
                     absorptivity: float = 1.0,
+                    t_rise: float = 0.0,
                     rtol_r: float = 0.05,
                     rtol_abs: float = 0.10,
                     rtol_thick: float = 0.02) -> ThermalResult:
@@ -384,6 +538,8 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
                     实际落到样品上的功率与"标称 10 W"未必相等，吸收率也不确定。
                     因此 k 的绝对值只在这个前提下有意义。
     absorptivity    样品表面对 1064 nm 的吸收率（0~1）
+    t_rise          挡片移开时的通光过渡时间 s（0 = 理想阶跃）。它会压低
+                    峰温升（因而压低 k），但几乎不改峰时刻（因而几乎不改 α）。
     rtol_*          相对误差估计，用于给出不确定度
     """
     res = ThermalResult()
@@ -392,6 +548,7 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
     res.t0_s = t0
     res.laser_power_w = laser_power_w
     res.absorptivity = absorptivity
+    res.t_rise_s = t_rise
 
     t = np.asarray(t, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
@@ -430,12 +587,24 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
 
     # ---- α：由峰时刻解析反解 ----
     try:
-        res.alpha_m2_s, A = alpha_from_tpeak(radius_m, res.t_peak_s, t0)
+        res.alpha_m2_s, A = alpha_from_tpeak(radius_m, res.t_peak_s, t0, t_rise)
     except ValueError as exc:
         res.reason = str(exc)
         return res
     res.alpha_mm2_s = res.alpha_m2_s * 1e6
-    res.G = peak_gain(A, res.t_peak_s, t0)
+    res.G = peak_gain(A, res.t_peak_s, t0, t_rise)
+
+    # ---- 峰顶平台：α 真正的误差来源 ----
+    # 峰顶是平的，locate_peak 给的只是平台里一点。平台越宽，α 越不确定，
+    # 而这个不确定度**不可能**通过多采点降低。必须显式算出来告诉用户。
+    t_lo, t_hi = peak_plateau(t, d, res.t_peak_s, res.dtheta_peak, sigma)
+    res.t_plateau = (t_lo, t_hi)
+    if t_hi > t_lo:
+        a_lo, _ = alpha_from_tpeak(radius_m, max(t_hi, t0 * 1.01), t0, t_rise)
+        a_hi, _ = alpha_from_tpeak(radius_m, max(t_lo, t0 * 1.01), t0, t_rise)
+        res.alpha_plateau_err = abs(a_hi - a_lo) / 2.0
+    else:
+        res.alpha_plateau_err = 0.0
 
     # 病态区：峰几乎贴在脉宽末尾时，(1−u)·(−ln(1−u)) → 0 而 α 发散。
     # 这时公式会给出一个"算术上正确、物理上无意义"的数（实测见过 929 mm²/s，
@@ -464,19 +633,22 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
     # ---- k：P 按单位厚度折算 ----
     res.P_w_m = laser_power_w * absorptivity / thickness_m
     res.k_w_mk, _ = k_from_peak(res.P_w_m, res.dtheta_peak, A,
-                                res.t_peak_s, t0)
+                                res.t_peak_s, t0, t_rise)
 
     # ---- 不确定度 ----
     res.alpha_err = alpha_uncertainty(
         radius_m, res.t_peak_s, res.alpha_m2_s,
         dr=radius_m * rtol_r, dt=res.t_peak_s * 0.01)
+    # 平台分量与传播分量按平方和合成：前者来自"峰顶是平的"，后者来自
+    # "r、t 读得准不准"，是两件互不相干的事，不能简单相加。
+    res.alpha_err = float(np.hypot(res.alpha_err, res.alpha_plateau_err))
     dP = res.P_w_m * float(np.hypot(rtol_abs, rtol_thick))
     res.k_err = k_uncertainty(
         res.k_w_mk, res.P_w_m, res.dtheta_peak, dP=dP,
         dtheta_err=0.05, alpha=res.alpha_m2_s, dalpha=res.alpha_err)
 
     # ---- 整条曲线的拟合：判断模型是否真的成立 ----
-    res.fit = fit_curve(t, y, radius_m, t0, res.baseline_c)
+    res.fit = fit_curve(t, y, radius_m, t0, res.baseline_c, t_rise)
     if res.fit.ok:
         res.fit.k = res.fit.amp * 0.0        # 幅度对应的 k 由 P 决定，见下
         if res.P_w_m > 0:
@@ -507,17 +679,43 @@ def _diagnose(res: ThermalResult) -> list[str]:
                 "（样品有限大、光斑有尺寸、存在散热与轴向导热）。"
                 "此时 α 与 k 只能当作量级估计，不能当作测量值。")
         if abs(f.t_peak_dev) > FIT_TPEAK_WARN:
+            # 只说方向，不说"晚"：dev 为负时模型峰比实测**早**，
+            # 早期版本把符号和措辞写死成"比实测晚 −1.12 s"，自相矛盾。
+            side = "晚" if f.t_peak_model > f.t_peak_data else "早"
             notes.append(
-                f"⚠ 模型峰时刻比实测晚 {(f.t_peak_model - f.t_peak_data):+.2f} s"
-                f"（{f.t_peak_dev * 100:+.0f}%），说明升温段的形状对不上。")
+                f"⚠ 模型峰时刻比实测{side} "
+                f"{abs(f.t_peak_model - f.t_peak_data):.2f} s"
+                f"（{abs(f.t_peak_dev) * 100:.0f}%），说明升温段的形状对不上。")
         d_a = abs(f.alpha - res.alpha_m2_s) / max(res.alpha_m2_s, 1e-12)
         if d_a > 0.15:
             notes.append(
                 f"峰点法与曲线法的 α 相差 {d_a * 100:.0f}%"
                 "（峰点法只用一个点，曲线法用了整条曲线，两者不一致说明"
                 "曲线本身不完全是这个模型的样子）。")
+    if res.t_plateau[1] > res.t_plateau[0]:
+        rel = res.alpha_plateau_err / max(res.alpha_m2_s, 1e-12)
+        notes.append(
+            f"峰顶是平的：{res.t_plateau[0]:.2f}…{res.t_plateau[1]:.2f} s 内"
+            f"温度都贴着峰值（相差不到 0.5σ），而 α ∝ 1/t_peak，"
+            f"所以仅这一项就让 α 有 ±{rel * 100:.0f}% 的不确定度"
+            f"（已并入上面给出的 ±{res.alpha_err * 1e6:.2f} mm²/s）。"
+            "这个误差不能靠多采数据消除：峰顶太平说明测温半径偏小，"
+            "加大 r 能让峰更尖。")
     notes.append(
         f"k 的绝对值依赖 P={res.P_w_m:,.0f} W/m，其中吸收率 "
         f"{res.absorptivity:g}、厚度 {res.thickness_m * 1e3:.2f} mm 是估计值；"
         "这两项错多少，k 就错多少。相对比较（同一样品不同温度）比绝对值可靠。")
+    if res.t_rise_s > 0:
+        # 把"过渡折算成多少等效降幅"直接说出来：这是本次 k 里已经扣掉的
+        # 一部分系统误差，用户需要知道扣了多少、凭什么扣的。
+        A_res = res.radius_m ** 2 / (4.0 * max(res.alpha_m2_s, 1e-12))
+        g0 = peak_gain(A_res, res.t_peak_s, res.t0_s)
+        g1 = peak_gain(A_res, res.t_peak_s, res.t0_s, res.t_rise_s)
+        rel = (f"（峰高按 {g1 / g0:.0%} 计，即过渡已压低 "
+               f"{(1 - g1 / g0) * 100:.0f}%）") if g0 > 0 else ""
+        notes.append(
+            f"已按遮挡过渡 {res.t_rise_s * 1e3:.0f} ms 修正模型{rel}。"
+            f"过渡占脉宽 {res.t0_s:g} s 的 "
+            f"{res.t_rise_s / res.t0_s * 100:.0f}%——这个比例是估计值，"
+            "它只影响 k，几乎不影响 α。")
     return notes

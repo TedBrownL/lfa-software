@@ -48,6 +48,8 @@ def main() -> int:
     ap.add_argument("--material", default="不锈钢")
     ap.add_argument("--thickness", type=float, default=1.0)
     ap.add_argument("--absorptivity", type=float, default=1.0)
+    ap.add_argument("--rise", type=float, default=0.0,
+                    help="遮挡过渡时间 ms（0 = 理想阶跃）")
     ap.add_argument("--duration", type=float, default=12.0,
                     help="开火后继续采样的秒数")
     args = ap.parse_args()

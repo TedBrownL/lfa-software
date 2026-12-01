@@ -104,6 +104,9 @@ class ExperimentConfig:
     #: 样品表面对 1064 nm 的吸收率（0~1）。抛光金属远小于 1，是 k 的
     #: 又一大不确定来源。
     absorptivity: float = 1.0
+    #: 挡片移开时的通光过渡时间 ms（0 = 理想阶跃）。挡片不可能瞬间移开，
+    #: 中间会经过"挡住半个光斑"的时刻。它压低峰温升→压低 k，几乎不改 α。
+    shutter_rise_ms: float = 0.0
 
     # 以下由程序填写
     started_at: str = ""                     # 实验开始时间（本地时间字符串）
@@ -140,6 +143,7 @@ class ExperimentConfig:
             f"测温半径：{self.radius_mm:g} mm",
             f"样品厚度：{self.thickness_mm:g} mm",
             f"表面吸收率：{self.absorptivity:g}",
+            f"遮挡过渡：{self.shutter_rise_ms:g} ms",
             f"环境温度：{self.ambient_k:g} K",
             f"激光功率：{self.laser_power_w:g} W",
             f"脉冲：{self.pulse_width_s:g} s × {self.pulse_count}",
@@ -684,6 +688,7 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
         f"| 测温半径 | {cfg.radius_mm:g} mm |",
         f"| 样品厚度 | {cfg.thickness_mm:g} mm |",
         f"| 表面吸收率 | {cfg.absorptivity:g} |",
+        f"| 遮挡过渡 | {cfg.shutter_rise_ms:g} ms |",
         f"| 环境温度 | {cfg.ambient_k:g} K |",
         f"| 激光功率 | {cfg.laser_power_w:g} W |",
         f"| 激光脉宽 | {cfg.pulse_width_s:g} s |",
@@ -773,6 +778,14 @@ def _thermal_markdown(th) -> list[str]:
         f"| 导热系数 k | {th.k_w_mk:.2f} ± {th.k_err:.2f} W/(m·K) |",
         f"| 峰值温升 Δθ_peak | {th.dtheta_peak:.3f} °C |",
         f"| 峰时刻 t_peak | {th.t_peak_s:.4f} s |",
+        f"| 遮挡过渡 t_rise | {th.t_rise_s * 1e3:.0f} ms |",
+    ]
+    if th.t_plateau[1] > th.t_plateau[0]:
+        out.append(
+            f"| 峰顶平台（峰值 2% 内） | {th.t_plateau[0]:.2f}…"
+            f"{th.t_plateau[1]:.2f} s（α 因此 ±"
+            f"{th.alpha_plateau_err * 1e6:.3f} mm²/s） |")
+    out += [
         f"| 冷态基线 | {th.baseline_c:.3f} °C |",
         f"| 单位厚度功率 P | {th.P_w_m:,.1f} W/m |",
         f"| 形状因子 G | {th.G:.4f} |",
@@ -826,6 +839,11 @@ def config_to_json(cfg: ExperimentConfig, res: AnalysisResult,
             "k_err_w_mk": thermal.k_err,
             "dtheta_peak_c": thermal.dtheta_peak,
             "t_peak_s": thermal.t_peak_s,
+            "t_rise_s": thermal.t_rise_s,
+            "noise_c": thermal.noise_c,
+            "snr": thermal.snr,
+            "plateau_s": list(thermal.t_plateau),
+            "alpha_plateau_err_mm2_s": thermal.alpha_plateau_err * 1e6,
             "baseline_c": thermal.baseline_c,
             "P_w_m": thermal.P_w_m,
             "G": thermal.G,
@@ -854,7 +872,8 @@ def compute_thermal(cfg: ExperimentConfig, t: np.ndarray, temp_c: np.ndarray):
             thickness_m=cfg.thickness_mm / 1000.0,
             t0=cfg.pulse_width_s,
             laser_power_w=cfg.laser_power_w,
-            absorptivity=cfg.absorptivity)
+            absorptivity=cfg.absorptivity,
+            t_rise=cfg.shutter_rise_ms / 1000.0)
     except Exception as exc:                                      # noqa: BLE001
         r = theory.ThermalResult()
         r.reason = f"热物性计算异常：{exc}"

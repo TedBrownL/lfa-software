@@ -429,19 +429,40 @@ class SolenoidLink:
             print(f"  >> {text}")
 
     def _read_line(self, timeout: float = 0.5):
+        """读一整行；**行尾未到就继续读**，绝不把半行当整行返回。
+
+        为什么必须这样：``serial.readline()`` 返回的是"缓冲区里到换行为止
+        的内容"，超时时给的是**半行**。早期实现直接把它交给解析器，结果
+        ``DONE PULSE on_us=... idx=1`` 被 USB 分包成两截后，前半截变成
+        ``kind='DONE PULSE on_us... off_u'``、后半截 ``s=1734567 ...``，
+        于是"收到 DONE"永远判不成立。真机上表现为：脉冲明明执行了
+        （温度有 1.09 °C 的峰），却报"未收到完整的结束回报"。
+        实测该链路一次 write 的字符是逐段到达的，不能假设 readline 一次到位。
+        """
         ser = self._ser
         if ser is None:
             return None
         deadline = time.perf_counter() + timeout
+        buf = ""
         while time.perf_counter() < deadline:
             chunk = ser.readline()
-            if chunk:
-                raw = chunk.decode("utf-8", "replace").strip()
-                if not raw:
-                    continue
-                if self.verbose:
-                    print(f"  << {raw}")
-                return _Reply.parse(raw)
+            if not chunk:
+                continue
+            try:
+                text = chunk.decode("utf-8", "replace")
+            except Exception:                                     # noqa: BLE001
+                continue
+            buf += text
+            # readline 只在遇到 \n 时算"完整行"；没有 \n 就是半行，接着读
+            if not buf.endswith("\n"):
+                continue
+            raw = buf.strip()
+            buf = ""
+            if not raw:
+                continue
+            if self.verbose:
+                print(f"  << {raw}")
+            return _Reply.parse(raw)
         return None
 
     def _wait_for(self, kinds: set[str], timeout: float):

@@ -98,7 +98,8 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     if thermal is not None and thermal.fit.ok:
         from . import theory as _th
         tt = np.linspace(max(float(t[0]), 1e-4), float(t[-1]), 1500)
-        yy = (_th.theta(tt, thermal.fit.A, thermal.fit.t0, thermal.fit.amp)
+        yy = (_th.theta(tt, thermal.fit.A, thermal.fit.t0, thermal.fit.amp,
+                        thermal.fit.t_rise)
               + thermal.baseline_c)
         if unit == "K":
             yy = yy + 273.15

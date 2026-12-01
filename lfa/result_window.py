@@ -235,6 +235,13 @@ class ResultWindow(QMainWindow):
             f"导热系数 k = {r.k_w_mk:.2f} ± {r.k_err:.2f} W/(m·K)",
             f"峰值温升 Δθ = {r.dtheta_peak:.3f} °C @ {r.t_peak_s:.3f} s",
         ]
+        if r.t_rise_s > 0:
+            lines.append(f"遮挡过渡 = {r.t_rise_s * 1e3:.0f} ms"
+                         f"（占脉宽 {r.t_rise_s / r.t0_s * 100:.0f}%，"
+                         f"已计入 α/k）")
+        if r.t_plateau[1] > r.t_plateau[0]:
+            lines.append(f"峰顶平台 {r.t_plateau[0]:.2f}…{r.t_plateau[1]:.2f} s"
+                         f"（α ±{r.alpha_plateau_err * 1e6:.2f} mm²/s）")
         if r.fit.ok:
             lines.append(f"曲线拟合 α = {r.fit.alpha * 1e6:.3f} mm²/s，"
                          f"残差 {r.fit.rel_rmse * 100:.1f}%")
@@ -281,7 +288,8 @@ class ResultWindow(QMainWindow):
             self._fit_curve.setData([], [])
             return
         tt = np.linspace(t0, t1, 1200)
-        yy = theory.theta(tt, f.A, f.t0, f.amp) + self.thermal.baseline_c
+        yy = (theory.theta(tt, f.A, f.t0, f.amp, f.t_rise)
+              + self.thermal.baseline_c)
         self._fit_curve.setData(tt, c_to_unit(yy, self.unit), connect="finite")
 
     def _apply_full_view(self) -> None:

@@ -365,6 +365,14 @@ class MainWindow(QMainWindow):
             "样品表面对 1064 nm 的吸收率（0~1）。抛光金属远小于 1，\n"
             "它是 k 绝对值最大的不确定来源。")
         f.addRow("表面吸收率", self.sp_abs)
+
+        self.sp_rise = _dspin(0.0, 200.0, 0.0, 5.0, " ms")
+        self.sp_rise.setToolTip(
+            "挡片移开时的通光过渡时间（0 = 理想阶跃）。\n"
+            "挡片不可能瞬间移开，中间会经过「挡住半个光斑」的时刻。\n"
+            "实测：过渡 10 ms 约压低峰高 5%（→k 偏低 5%），50 ms 压低 19%。\n"
+            "它几乎不影响 α。不确定就填 0，此时 k 的结果偏高。")
+        f.addRow("遮挡过渡", self.sp_rise)
         pl.addWidget(gb_cfg)
 
         gb_run = QGroupBox("实验控制")
@@ -757,6 +765,7 @@ class MainWindow(QMainWindow):
             radius_mm=float(self.sp_radius.value()),
             thickness_mm=float(self.sp_thick.value()),
             absorptivity=float(self.sp_abs.value()),
+            shutter_rise_ms=float(self.sp_rise.value()),
         )
 
     def _start_experiment(self) -> None:
