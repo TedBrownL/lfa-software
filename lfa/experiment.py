@@ -199,15 +199,61 @@ def smooth_series(y: np.ndarray, level: float) -> np.ndarray:
     return boxcar(y, smooth_level_to_width(len(y), level))
 
 
+#: 峰坐标用的平滑度。与结果窗口滑条的默认值一致（``DEFAULT_SMOOTH``），
+#: 让"图上画的曲线"和"标在曲线上的峰点"是同一平滑度下的同一条线。
+PEAK_SMOOTH_LEVEL = 0.5
+
+
+def peak_on_curve(t: np.ndarray, y: np.ndarray,
+                  level: float = PEAK_SMOOTH_LEVEL) -> tuple[float, float, int]:
+    """峰值点的坐标：**平滑曲线上的最高点**。返回 ``(t, T, index)``。
+
+    为什么不取原始数据的最低温/最高温点：峰顶是平的，单点噪声让"最高点"
+    每次落在不同的噪声尖上。实测同一条真机曲线，在峰顶 ±0.6 s 内滑动取值点，
+    峰高的极差达 **44%**；而 k ∝ 1/Δθ_peak，这个抖动会原样变成 k 的抖动。
+    取"±1 s 内的最大值"更糟：它稳定地抓同一个噪声尖，峰高偏高 **47%**，
+    等于 k 系统性偏低 **32%**（见 tools/peak_estimator_bias.py）。
+
+    直接取平滑曲线的顶点，好处是**标记点必然落在画出来的那条线上**——
+    用户看到的点和线是同一个对象，不会出现"点飘在曲线外面"。实测这个
+    做法的峰高对平滑度不敏感：level 从 0.2 到 1.0，峰高只变 1.6%
+    （见 tools/diag_peak_on_curve.py）。
+
+    平滑度越低，顶点越贴噪声、峰高偏大（level=0 时比 level=0.5 高 1.6%），
+    这是"读曲线上的一点"无法回避的性质，界面上把数值和曲线一起显示，
+    让这个依赖关系可见，而不是隐藏它。
+    """
+    s = smooth_series(y, level)
+    i = int(np.argmax(s))
+    return float(t[i]), float(s[i]), i
+
+
+def peak_height(t: np.ndarray, y: np.ndarray, i_peak: int,
+                level: float = PEAK_SMOOTH_LEVEL) -> tuple[float, float]:
+    """峰高：平滑曲线在 ``i_peak`` 处的值。返回 ``(峰高, 平滑窗宽s)``。
+
+    与 :func:`peak_on_curve` 同一套规则，供只知道索引的调用方使用。
+    """
+    s = smooth_series(y, level)
+    n = y.size
+    fs = (n - 1) / max(float(t[-1] - t[0]), 1e-9) if n > 1 else 1.0
+    w = smooth_level_to_width(n, level)
+    return float(s[i_peak]), float(w / max(fs, 1e-9))
+
+
 # --------------------------------------------------------------------------
 # 峰值识别
 # --------------------------------------------------------------------------
 
 @dataclass
 class Peak:
-    t: float      # 相对时间零点的秒数
-    temp_c: float
+    t: float      # 相对时间零点的秒数：平滑曲线顶点
+    temp_c: float  # 峰高：平滑曲线在该顶点的值（与图上画的线同一条）
     index: int    # 在传入数组中的下标（便于回查原始数据）
+    #: 该次峰值所用的平滑度（0..1）。峰高依赖它，报告里要写清楚。
+    smooth_level: float = 0.0
+    #: 平滑窗宽（s）。配合 ``smooth_level`` 说明"这个峰高是怎么读出来的"。
+    smooth_width_s: float = 0.0
 
 
 @dataclass
@@ -380,7 +426,8 @@ def find_peaks(t: np.ndarray, temp: np.ndarray, count: int,
                pulse_width_s: float = 0.0,
                max_points: int = 20000,
                min_height_ratio: float = 0.30,
-               noise_sigmas: float = 4.0) -> list[Peak]:
+               noise_sigmas: float = 4.0,
+               smooth_level: float = PEAK_SMOOTH_LEVEL) -> list[Peak]:
     """在整段数据里找出 ``count`` 个最显著的峰，按时间排序。
 
     **判据是"相对局部基线的高度"，不是 prominence。**
@@ -394,10 +441,15 @@ def find_peaks(t: np.ndarray, temp: np.ndarray, count: int,
     改用峰高后判据变得物理直观：一次脉冲的温升会明显高于它之前的冷态基线，
     而噪声起伏只有基线附近 ±3σ 的抖动。
 
-    流程：轻微平滑 → 分桶求局部基线 → 候选 = 高于基线的局部极大 →
+    流程：候选识别用轻微平滑（4 ms，太强的平滑会把相邻两个脉冲并成一个）
+    → 分桶求局部基线 → 候选 = 高于基线的局部极大 →
     过滤掉峰高低于 ``max(min_height_ratio × 最大峰高, noise_sigmas × σ)`` 的
     → 按峰高取前 ``count`` 个（强制最小间隔，防止同一峰顶的锯齿被数两次）
-    → 回到原始分辨率精修位置，峰顶平台取时间均值。
+    → **在 ``smooth_level`` 那条曲线上**定位顶点，取该点的 t 与温度。
+
+    定位与取值都用同一条曲线，所以峰点必然落在界面/导出图画出的线上。
+    识别窗（4 ms）与定位窗（``smooth_level``，默认约 78 ms）分开是必要的：
+    识别要窄以免并峰，定位要宽以免被噪声尖带走。
 
     找不到足够的峰时返回已有的（调用方据此判定实验异常）。
     """
@@ -410,6 +462,8 @@ def find_peaks(t: np.ndarray, temp: np.ndarray, count: int,
     fs = n / max(t[-1] - t[0], 1e-9) if n > 1 else 1.0
     light_w = max(1, int(round(fs * 0.004)))        # ≈4 ms
     s = boxcar(raw, light_w)
+    # 定位与取值用的曲线：与界面滑条同一平滑度，峰点因此落在画出的线上
+    s_loc = boxcar(raw, smooth_level_to_width(n, smooth_level))
 
     idx_d, y_d, d = _decimate_max(s, max_points)
     base = _baseline(y_d)
@@ -457,17 +511,51 @@ def find_peaks(t: np.ndarray, temp: np.ndarray, count: int,
             half = max((t[-1] - t[0]) / 2.0, 1e-3)
         lo = max(0, int(np.searchsorted(t, tj - half, "left")))
         hi = min(n, max(int(np.searchsorted(t, tj + half, "right")), lo + 1))
-        seg = s[lo:hi]
-        k = int(seg.argmax()) + lo
 
-        # 峰顶平台：与峰顶相差不到 5% 幅度的点取时间均值
-        # （对应需求里"一个脉冲内有多个峰点时取均值"）
-        rise = float(s[k] - seg.min())
-        band = max(1e-9, 0.05 * rise)
-        near = np.nonzero(seg >= s[k] - band)[0] + lo
-        t_peak = float(np.mean(t[near])) if near.size else float(t[k])
+        # 峰时刻：分两步定。
+        #
+        # 第一步——在**这条峰所属的整个区域**（half 为界，即到相邻峰的中点）
+        # 里找平滑曲线的最高点。这一步必须用宽区域：二维线源的峰顶极平，
+        # 识别阶段用 4 ms 平滑+抽稀取最大值时，挑中的往往是平坦区里某个
+        # 噪声尖（实测挑到 7.645 s，真正的顶点在 9.32 s，差 1.7 s）。
+        # 宽区域 + 0.5 级平滑把噪声压到残余 0.005 °C，顶点才回到真峰上。
+        loc_w = smooth_level_to_width(n, smooth_level)
+        loc_w_s = loc_w / max(fs, 1e-9)
+        lo_r = max(0, int(np.searchsorted(t, tj - half, "left")))
+        hi_r = min(n, max(int(np.searchsorted(t, tj + half, "right")),
+                          lo_r + 1))
+        seg_r = s_loc[lo_r:hi_r]
+        k_r = int(seg_r.argmax())
+        t_apex = float(t[lo_r + k_r])
 
-        peaks.append(Peak(t=t_peak, temp_c=float(raw[k]), index=k))
+        # 第二步——只在这个顶点周围的**窄邻域**做抛物线细化，取亚采样顶点。
+        # 邻域要窄（约 0.3 s）：宽了会把峰肩拉进来，抛物线拟合出偏早的顶点；
+        # 窄了仍是噪声。0.3 s 在 9 s 量级的峰上约对应 ±1.6% 的 t_peak。
+        n_ref = max(15, int(0.15 * fs))
+        lo_n = max(lo_r, lo_r + k_r - n_ref)
+        hi_n = min(hi_r, lo_r + k_r + n_ref + 1)
+        if hi_n - lo_n >= 9:
+            step = max(1, (hi_n - lo_n) // 1200)
+            xs = t[lo_n:hi_n:step]
+            ys = s_loc[lo_n:hi_n:step]
+            u = xs - t_apex
+            if u.size >= 5:
+                c2, c1, _ = np.polyfit(u, ys, 2)
+                if c2 < 0 and np.isfinite(c2):
+                    du = -c1 / (2.0 * c2)
+                    if u[0] <= du <= u[-1]:
+                        t_apex = float(t_apex + du)
+
+        # 峰高 = **平滑曲线**在峰时刻处的值（线性插值，保证点落在线上）。
+        # 这样标记的纵坐标随平滑度滑块变化，与图上画的曲线永远一致；
+        # 取原始数据单点会被噪声尖带走（±0.6 s 内极差 44%），取 ±1 s 内
+        # 最大值则系统性偏高 47%（→ k 偏低 32%）。
+        h = float(np.interp(t_apex, t, s_loc))
+        k = int(np.argmin(np.abs(t - t_apex)))
+
+        peaks.append(Peak(t=t_apex, temp_c=h, index=k,
+                          smooth_level=float(smooth_level),
+                          smooth_width_s=loc_w_s))
     return peaks
 
 
@@ -782,7 +870,7 @@ def _thermal_markdown(th) -> list[str]:
     ]
     if th.t_plateau[1] > th.t_plateau[0]:
         out.append(
-            f"| 峰顶平台（峰值 2% 内） | {th.t_plateau[0]:.2f}…"
+            f"| 峰顶平台（峰值 − 2·SE 以上） | {th.t_plateau[0]:.2f}…"
             f"{th.t_plateau[1]:.2f} s（α 因此 ±"
             f"{th.alpha_plateau_err * 1e6:.3f} mm²/s） |")
     out += [

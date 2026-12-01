@@ -87,8 +87,9 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
 
     dpi = 200
     fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi)
-    # 边距留足：横轴标题与刻度数字曾经叠在一起，就是因为下边距太小
-    fig.subplots_adjust(left=0.075, right=0.975, top=0.885, bottom=0.115)
+    # 边距留足：横轴标题与刻度数字曾经叠在一起，就是因为下边距太小。
+    # bottom 还要给图下方那行 α/k 脚注留位置（脚注在 y=0.035 的图坐标上）。
+    fig.subplots_adjust(left=0.075, right=0.975, top=0.885, bottom=0.175)
     ax = fig.add_subplot(111)
 
     xs, ys = envelope(t, y_disp, width * 2)
@@ -111,11 +112,20 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
         n_rows = min(len(res.intervals), ex.MAX_BANDS)
 
     lo, hi = float(np.min(ys)), float(np.max(ys))
-    # 模型曲线可能略高于实测（拟合的 amp 是自由的），纵轴要把它也框进去，
-    # 否则虚线会被裁掉一截，看起来像"模型更矮"。
+    # 模型曲线也框进纵轴——但必须用它**实际画出来的**范围，不能拿 amp 当高度。
+    # amp 是温升幅度（Δθ = amp·shape，峰值约 amp/3~1，视 A 而定），
+    # 不是绝对温度。早期把 amp+baseline 当 hi，实测把纵轴从 1.9 °C 撑到
+    # 59.9 °C，曲线只占 2% 高度，看起来就是一条直线。
     if thermal is not None and thermal.fit.ok:
-        hi = max(hi, float(thermal.fit.amp + thermal.baseline_c
-                           + (273.15 if unit == "K" else 0.0)))
+        from . import theory as _th_fit
+        tt_fit = np.linspace(max(float(t[0]), 1e-4), float(t[-1]), 1500)
+        yy_fit = (_th_fit.theta(tt_fit, thermal.fit.A, thermal.fit.t0,
+                                thermal.fit.amp, thermal.fit.t_rise)
+                  + thermal.baseline_c)
+        if unit == "K":
+            yy_fit = yy_fit + 273.15
+        hi = max(hi, float(np.max(yy_fit)))
+        lo = min(lo, float(np.min(yy_fit)))
     ylo, yhi, rows = ex.band_layout(lo, hi, n_rows)
 
     if res.ok:
@@ -127,20 +137,36 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
             ax.plot(px, py, linestyle="none", marker="o", markersize=8,
                     markerfacecolor="#1f6feb", markeredgecolor="white",
                     markeredgewidth=1.2, label="温度峰点", zorder=5)
+            # 标注高度错开：相邻两个峰的峰顶高度往往只差几 mK，文字框会互相
+            # 叠上（实测 M₄ 与 M₅ 的框重叠 161×26 px）。按序号奇偶把文字
+            # 抬到两档不同的高度，横向再近也不会碰到。
+            span_y = max(hi - lo, 1e-9)
             for i, (x, yy) in enumerate(zip(px, py), 1):
                 # 用 mathtext 写下标：微软雅黑没有 ₁₂ 这些字形，
                 # 直接写会渲染成方块。$M_1$ 由 matplotlib 的数学字体排。
-                ax.annotate(f"$M_{i}$ ({x:.3f} s, {yy:.2f} {unit_sym})",
-                            xy=(x, yy), xytext=(6, 10),
-                            textcoords="offset points",
-                            fontsize=9, color="#1f6feb")
+                txt = f"$M_{i}$ ({x:.3f} s, {yy:.2f} {unit_sym})"
+                # 靠近右边界时把文字翻到点的左侧：否则最后一个峰的标注
+                # 会顶出图幅（实测 M₃ 的框右端到 2410 px，图宽 2400）。
+                x0, x1 = ax.get_xlim()
+                near_right = (x - x0) / max(x1 - x0, 1e-9) > 0.82
+                # 奇偶两档：偶数号抬高一档（数据坐标里的固定高度差）
+                lift = span_y * (0.055 if i % 2 == 0 else 0.012)
+                ax.annotate(
+                    txt, xy=(x, yy + lift),
+                    xytext=(-8, 4) if near_right else (6, 4),
+                    textcoords="offset points",
+                    ha="right" if near_right else "left",
+                    fontsize=9, color="#1f6feb")
 
         # 区间横线：与界面完全同一套排布（全部同高，分段 + 共享端头）
         if rows:
             y_line = rows[0]                 # 所有横线同高
             span = max(hi - lo, 1e-9)
             tick_h = span * 0.030
-            ext_bottom = y_line - span * 0.10
+            # 虚线向下延伸只到"峰顶之上"为止，不能伸进曲线区。
+            # 实测原来伸到 y_line − 0.10·span（≈ 峰顶高度），正好横穿峰点
+            # 与曲线，看起来像标注线"插进"了数据里。
+            ext_bottom = y_line - tick_h * 2.0
 
             for iv in res.intervals[:len(rows)]:
                 ax.plot([iv.t0, iv.t1], [y_line, y_line],
@@ -156,10 +182,22 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
                         color="#999999", linewidth=0.8,
                         linestyle=(0, (4, 3)), zorder=3)
 
+            # 段标签：先按"标签宽度 ≤ 段宽"决定是否换行，避免文字压到相邻段。
+            # M₁B′ 这类尾段往往只有 2 s 宽，一行 "M₁B′  2.1977 s" 的图宽
+            # 会超过段宽，和 AM₁ 的标签撞在一起。
             for iv in res.intervals[:len(rows)]:
-                ax.text((iv.t0 + iv.t1) / 2.0, y_line + tick_h * 1.5,
-                        f"{_label_tex(iv.label)}  {iv.duration:.4f} s",
-                        ha="center", va="bottom", fontsize=9, color="#222222")
+                mid = (iv.t0 + iv.t1) / 2.0
+                seg_w = abs(iv.t1 - iv.t0)
+                label = f"{_label_tex(iv.label)}  {iv.duration:.4f} s"
+                # 粗估：一个字符约 0.6 em，9 pt 在 200 dpi 下约 25 px
+                est_px = len(label) * 13
+                ax_w_px = ax.get_window_extent().width
+                seg_px = ax_w_px * seg_w / (float(t[-1]) * 1.02 - min(0.0, float(t[0])))
+                if est_px > seg_px * 0.95:
+                    label = f"{_label_tex(iv.label)}\n{iv.duration:.4f} s"
+                ax.text(mid, y_line + tick_h * 1.5, label,
+                        ha="center", va="bottom", fontsize=9,
+                        color="#222222", linespacing=1.25)
 
     ax.set_xlim(min(0.0, float(t[0])) - 0.01 * max(float(t[-1]) - min(0.0, float(t[0])), 1e-3),
                 float(t[-1]) * 1.01)
@@ -170,6 +208,13 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     # 刻度不要用 1e-3 这种科学计数法，直接给小数
     ax.xaxis.set_major_formatter(ScalarFormatter(useOffset=False))
     ax.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
+    # 刻度只落在数据范围内：默认的 MaxNLocator 会在轴端外多给一个刻度，
+    # 实测画出 "-2" 与 "12"，两个数字都跑到图幅外（左侧 -49 px）。
+    from matplotlib.ticker import MaxNLocator
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=8, steps=[1, 2, 2.5, 5, 10],
+                                          prune="both"))
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=7, steps=[1, 2, 2.5, 5, 10],
+                                          prune="both"))
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     ax.grid(False)
@@ -180,27 +225,35 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
         title += f"（{cfg.material}）"
     fig.suptitle(title, fontsize=14, y=0.965)
 
+    # 图例放在坐标区**上方**、与图题之间：loc="lower right" 会压住曲线
+    # （实测衰减段有 639 个采样点落在图例框内）。上方右侧既不遮曲线，
+    # 也不与横线标注（在坐标区顶部）相撞。
     handles, labels = ax.get_legend_handles_labels()
     if handles:
-        ax.legend(handles, labels, loc="lower right", fontsize=9,
-                  frameon=False)
+        ax.legend(handles, labels, loc="lower right",
+                  bbox_to_anchor=(1.0, 1.005), ncol=len(handles),
+                  fontsize=9, frameon=False, borderaxespad=0.2)
 
-    # 热物性结果写在图内左上角：图与数字一起走，单看图就知道结论。
-    # 放在 axes 坐标（0~1）里，不受数据范围影响。
+    # 热物性结果放在图**下方**的脚注区。
+    # 原来贴在坐标区左上角（0.015, 0.975），实测与纵轴顶端的刻度标签、
+    # 以及"峰顶平台"横线的标注挤在一起。放图外既不遮挡任何要素，
+    # 也不占用纵轴空间——纵轴可以专心把曲线撑满。
     if thermal is not None:
         if thermal.ok:
             txt = (f"$\\alpha$ = {thermal.alpha_mm2_s:.3f} ± "
-                   f"{thermal.alpha_err * 1e6:.3f} mm$^2$/s\n"
-                   f"$k$ = {thermal.k_w_mk:.2f} ± {thermal.k_err:.2f} W/(m·K)")
+                   f"{thermal.alpha_err * 1e6:.3f} mm$^2$/s     "
+                   f"$k$ = {thermal.k_w_mk:.2f} ± {thermal.k_err:.2f} W/(m·K)"
+                   f"     $\\Delta\\theta_{{peak}}$ = {thermal.dtheta_peak:.3f} °C"
+                   f" @ {thermal.t_peak_s:.3f} s")
             if not (thermal.fit.ok and thermal.fit.good):
-                txt += "\n（模型与曲线存在系统性偏差，见结论）"
-            ax.text(0.015, 0.975, txt, transform=ax.transAxes,
-                    ha="left", va="top", fontsize=10.5, color="#1f3b73",
-                    bbox=dict(boxstyle="round,pad=0.45", facecolor="#f2f6ff",
-                              edgecolor="#b9c9e8", linewidth=0.8))
+                txt += "     （模型与曲线存在系统性偏差，见结论）"
+            fig.text(0.5, 0.042, txt, ha="center", va="center", fontsize=10.5,
+                     color="#1f3b73",
+                     bbox=dict(boxstyle="round,pad=0.5", facecolor="#f2f6ff",
+                               edgecolor="#b9c9e8", linewidth=0.8))
         else:
-            ax.text(0.015, 0.975, "热物性未能计算", transform=ax.transAxes,
-                    ha="left", va="top", fontsize=10, color="#c0392b")
+            fig.text(0.5, 0.042, "热物性未能计算", ha="center", va="center",
+                     fontsize=10, color="#c0392b")
 
     buf = _io.BytesIO()
     fig.savefig(buf, format="png", dpi=dpi, facecolor="white")

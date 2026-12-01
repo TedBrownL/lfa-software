@@ -51,6 +51,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 import numpy as np
 from scipy.optimize import curve_fit
@@ -61,6 +62,11 @@ FIT_RMSE_WARN = 0.05
 
 #: 峰时刻相对偏差超过这个比例也提示
 FIT_TPEAK_WARN = 0.10
+
+#: 曲线拟合最多使用多少个点。原始数据在 6.4 kHz 下常达 15 万点，
+#: 直接拟合要 5 s 以上（实测 5.3 s），界面每动一次滑块就卡住。
+#: 抽到 3000 点后形状信息不受影响（相邻点仍相距约 0.05 s），耗时降到毫秒级。
+_FIT_MAX_POINTS = 3000
 
 #: 峰时刻与脉宽之比低于这个值时，α 的反解是病态的。
 #:
@@ -335,7 +341,7 @@ class ThermalResult:
     #: 给的只是平台里的一点，α ∝ 1/t_peak 对这一点很敏感；这个分量
     #: 无法靠多采数据降低，只能靠加大测温半径/降低峰顶平坦度。
     alpha_plateau_err: float = 0.0
-    #: 峰顶平台的时间范围 (t_lo, t_hi)，温度在峰值 2% 以内的那段
+    #: 峰顶平台的时间范围 (t_lo, t_hi)：平滑后温度在「峰值 − 2·SE」以上的那段
     t_plateau: tuple[float, float] = (0.0, 0.0)
     k_err: float = 0.0
     fit: CurveFit = field(default_factory=CurveFit)
@@ -348,40 +354,61 @@ class ThermalResult:
 
 def peak_plateau(t: np.ndarray, d: np.ndarray, t_peak: float,
                  dtheta_peak: float, sigma: float = 0.0,
-                 half_frac: float = 0.02) -> tuple[float, float]:
-    """峰顶"平台"的时间跨度：温度落在峰值附近（不低于最低门槛）的那段。
+                 k_sigma: float = 2.0,
+                 smooth_s: float = 1.0) -> tuple[float, float]:
+    """峰顶"平台"的时间跨度：平滑后温度落在「峰值 − k·SE」以上的那段。
 
-    为什么需要它：二维线源的峰顶非常平——峰附近温度对时间的二阶导很小，
-    实测里出现过 6.5 s 到 12 s 全落在同一个 0.1 °C 量化台阶上的情况。
-    这时 ``locate_peak`` 给出的那一个时刻其实只是平台里随机的一点，
-    而 α ∝ 1/t_peak 直接线性地依赖它：
+    为什么需要它：二维线源的峰顶非常平，``locate_peak`` 给出的那一个时刻
+    只是平台里的一点，而 α ∝ 1/t_peak 线性依赖它。峰顶越平，α 越不确定，
+    而且**这个不确定度不随采样时间增加而下降**——多加采样只会让平台判得
+    更准，不会让曲线变得更尖。
 
-        实测 t_peak 在 8.0…11.0 s 之间，α 就在 2.9…2.1 mm²/s 之间。
+    阈值为什么是「SE」而不是百分比：试过的几种都不行——
+      * 固定百分比（"峰值 2% 以内"）：实测阈值在 1.5%~3% 之间动一点，平台
+        跨度就从 0.3 s 跳到 3 s，报出的 α 误差随阈值任意变化，不是客观量。
+      * 曲率判据：峰顶曲率被噪声淹没，平滑后仍测不出稳定拐点。
+      * 平滑窗 0.1 s + 以 ``max(ds)`` 为基准：``max`` 本身就是噪声的最大值，
+        峰顶平坦时它随噪声实现乱跳，跨度在 0.011 s 与 0.0018 s 之间反复
+        （k 从 2 增到 3，跨度反而变小）——单调性都不满足。
 
-    也就是说 **α 的真实不确定度由平台宽度决定，不是由噪声决定**。
+    现在的做法：
+      1. 平滑窗取 ``smooth_s``（默认 1 s）。必须这么宽：峰顶 ±1 s 内的真实
+         跌幅只有 0.026 °C，而单点 σ≈0.1 °C，窄窗下"峰顶形状"完全被噪声
+         淹没，平台边界由噪声而非曲线决定。1 s 窗把残余噪声压到 0.0013 °C，
+         比真实跌幅小一个量级，边界才由形状决定。
+      2. 阈值基准取 ``ds[i_peak]``（峰时刻处的值），不用 ``max(ds)``——
+         避免把噪声极值当成"峰值"。
+      3. SE = σ/√w，是这条数据**能分辨**的最小高度差；k=2 约对应 95%。
+         于是阈值来自数据本身，换一条曲线自动跟着变。
 
-    门槛怎么取：``dtheta_peak·(1−half_frac)`` 与 ``dtheta_peak − 0.5σ``
-    取**更宽松**的那个（即离峰顶更远的边界）。只用百分比不行——实测
-    峰 1.06 °C、量化台阶 0.1 °C（= 9.5%），2% 的门槛根本找不到平台，
-    会报出"平台宽度为 0"这种明显不实的结论。噪声项保证阈值不严于
-    数据本身的分辨力。
+    实测稳定性（真机 16 万点、σ=0.105 °C）：平滑窗 1.0→3.0 s、k 从 1 到 4，
+    平台跨度在 0.4~1.8 s 之间**单调**变化，对应的 α 不确定度 0.05~0.27 mm²/s，
+    没有数量级跳跃。见 tools/diag_plateau_stability.py。
 
     返回 ``(t_lo, t_hi)``，平台左右边界；无平台时返回 (t_peak, t_peak)。
     """
-    thr = dtheta_peak * (1.0 - half_frac)
-    if sigma > 0:
-        thr = min(thr, dtheta_peak - 0.5 * sigma)
-    # 先把曲线平滑再判边界：σ 与阈值只差几个百分点，逐点判会被噪声
-    # 立刻打断（实测峰 1.06 °C、σ=0.105 °C，阈值比峰低 5%，噪声一步就
-    # 掉下去）。平滑窗取采样点数的 0.5%，约等于 100 ms 量级。
     from .experiment import boxcar
-    w = max(3, int(d.size * 0.005))
-    ds = boxcar(np.asarray(d, dtype=np.float64), w)
-    m = ds >= thr
-    if m.sum() < 3:
+
+    d = np.asarray(d, dtype=np.float64)
+    fs = (d.size - 1) / max(float(t[-1] - t[0]), 1e-9) if d.size > 1 else 1.0
+    w = max(3, int(round(smooth_s * fs)))
+    ds = boxcar(d, min(w, max(3, d.size // 8)))
+
+    se = (sigma / np.sqrt(w)) if sigma > 0 else 0.0
+    if se <= 0:
         return t_peak, t_peak
-    # 只保留峰附近连续的一段，避免把别处的异常值算进来
+
     i = int(np.argmin(np.abs(t - t_peak)))
+    thr = float(ds[i]) - k_sigma * se
+    m = ds >= thr
+
+    if not m[i]:
+        # 峰时刻落在阈值以下（平滑把这一点压低），就近找一个在阈上的
+        idx = np.nonzero(m)[0]
+        if idx.size == 0:
+            return t_peak, t_peak
+        i = int(idx[np.argmin(np.abs(idx - i))])
+
     lo = i
     while lo > 0 and m[lo - 1]:
         lo -= 1
@@ -419,24 +446,33 @@ def locate_peak(t: np.ndarray, d: np.ndarray,
     1.3 °C 的峰在峰顶 ±1 s 内的起伏只有几 mK，直接 argmax 会随机取到某个
     噪声极大点上，导致 α 偏差 20% 以上。
 
-    做法：先按 ``smooth_s`` 做滑动平均再取极大，然后用抛物线拟合峰顶邻域
-    得到亚采样精度的峰时刻。峰温升仍取**原始**数据在该时刻邻域内的均值，
-    避免平滑把峰值削低。
+    做法：按 ``smooth_s`` 的**时间窗**做滑动平均（不是按点数！）再取极大，
+    然后用抛物线拟合峰顶邻域得到亚采样精度的峰时刻。峰温升取**平滑曲线**
+    在峰时刻处的值（与界面同一条线）。
+
+    为什么窗要按时间算：早期写成 ``w = fs * smooth_s`` 点，在 6.4 kHz 的原始
+    数据上没问题，但曲线拟合前会把数据抽稀到 3000 点（约 33 Hz），此时
+    ``w ≈ 2.6`` 点，平滑等于没做，峰时刻偏到 9.97 s（真值 9.32 s）。
+    同一个函数必须对不同采样密度给出同一答案。
     """
     from .experiment import boxcar
 
     d = np.asarray(d, dtype=np.float64)
     n = d.size
-    if n < 50:
+    if n < 12:
         i = int(np.argmax(d))
         return float(t[i]), float(d[i])
 
+    # 窗宽按时间折算成点数。调用方必须传足够密的数据：峰顶极平，
+    # 采样太稀时"峰"完全由噪声决定（实测抽稀到 33 Hz 时峰时刻偏到 9.97 s，
+    # 全分辨率是 9.32 s）。所以 :func:`fit_curve` 在抽稀之前先用原始数据定位。
     fs = (n - 1) / max(float(t[-1] - t[0]), 1e-9)
-    w = max(1, int(round(fs * smooth_s)))
+    w = max(3, int(round(fs * smooth_s)))
     s = boxcar(d, min(w, max(3, n // 8)))
     i = int(np.argmax(s))
 
-    # 峰顶抛物线拟合：取顶点两侧各 k 点，拟合 y = a τ² + b τ + c
+    # 峰顶抛物线拟合：取顶点两侧各 k 点，拟合 y = a τ² + b τ + c。
+    # k 按**点数**取（约 0.15 个平滑窗），再夹到数组的 1/10。
     k = max(3, min(int(0.15 * w) + 3, n // 10))
     lo, hi = max(0, i - k), min(n, i + k + 1)
     if hi - lo >= 5:
@@ -456,11 +492,12 @@ def locate_peak(t: np.ndarray, d: np.ndarray,
     else:
         t_pk = float(t[i])
 
-    # 峰温升取原始数据在峰时刻附近的均值（平滑会把尖顶削低）
-    j = int(np.argmin(np.abs(t - t_pk)))
-    half = max(1, min(w, 50) // 2)
-    seg = d[max(0, j - half): j + half + 1]
-    return t_pk, float(np.mean(seg))
+    # 峰温升取**平滑曲线**在峰时刻处的值（与界面/导出图画出的线同一套规则）：
+    # 取原始单点会落在一个噪声尖上，取 ±1 s 内最大值又系统性偏高 47%
+    # （→ k 偏低 32%），两者都不对。平滑后峰顶的残余噪声只有 0.005 °C 量级。
+    # 用上面已经算好的 s（同一窗宽），避免再平滑一遍。
+    h = float(np.interp(t_pk, t, s))
+    return t_pk, h
 
 
 def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
@@ -484,8 +521,24 @@ def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
         return cf
 
     tf, yf = t[ok], d[ok]
-    cf.t_peak_data, _ = locate_peak(tf, yf)
     cf.n_points = int(tf.size)
+
+    # 峰时刻必须用**全分辨率**数据算：峰顶极平，定位精度依赖采样密度。
+    # 实测同一段数据抽稀到 3000 点（33 Hz）时峰时刻偏到 9.97 s，而全分辨率
+    # 是 9.32 s。locate_peak 本身只要 1.6 ms（15 万点），不是瓶颈。
+    cf.t_peak_data, _ = locate_peak(tf, yf)
+
+    # 拟合前再抽稀：6.4 kHz 下零点后往往有 15 万点，直接丢给 curve_fit 要
+    # 5.3 s（实测），界面每动一次滑块就卡死一次。抽到约 3000 点：
+    #   * 噪声被平均掉，A 的后验由整条曲线的形状决定，不靠点数堆精度；
+    #   * 抽稀后相邻点仍相隔约 0.05 s，远小于曲线的特征时间（秒量级），
+    #     不会漏掉形状信息；
+    #   * 耗时降到毫秒级（实测 97 ms），滑条可以实时重算。
+    # 用等间隔抽样而不是平滑：平滑会改变曲线的幅度与形状，拟合出的 amp
+    # 会被平滑窗"削掉"一截，而 amp 直接决定 k。
+    if tf.size > _FIT_MAX_POINTS:
+        step = int(math.ceil(tf.size / _FIT_MAX_POINTS))
+        tf, yf = tf[::step], yf[::step]
 
     try:
         a0, _ = alpha_from_tpeak(radius_m, cf.t_peak_data, t0, t_rise)
@@ -696,7 +749,7 @@ def _diagnose(res: ThermalResult) -> list[str]:
         rel = res.alpha_plateau_err / max(res.alpha_m2_s, 1e-12)
         notes.append(
             f"峰顶是平的：{res.t_plateau[0]:.2f}…{res.t_plateau[1]:.2f} s 内"
-            f"温度都贴着峰值（相差不到 0.5σ），而 α ∝ 1/t_peak，"
+            f"温度都贴着峰值（相差在平滑曲线 2 倍标准误以内），而 α ∝ 1/t_peak，"
             f"所以仅这一项就让 α 有 ±{rel * 100:.0f}% 的不确定度"
             f"（已并入上面给出的 ±{res.alpha_err * 1e6:.2f} mm²/s）。"
             "这个误差不能靠多采数据消除：峰顶太平说明测温半径偏小，"

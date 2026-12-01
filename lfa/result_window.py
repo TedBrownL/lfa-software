@@ -326,16 +326,24 @@ class ResultWindow(QMainWindow):
             return
 
         # ---- 峰点：曲线上打点 + 坐标文字 ----
+        # 峰**时刻**用分析结果（定窗口的那一个），纵坐标取**当前平滑度**下
+        # 曲线在该时刻的值——这就是"把峰时间对过去、取平滑后曲线的交点"。
+        # 这样滑动滑条时点始终贴在线上；若沿用分析时的峰高，滑条一动点就会
+        # 和曲线脱开（实测 level 0→0.5 峰高差 1.6%，肉眼可见点浮在线外）。
+        y_disp = self._curve.yData
+        unit_sym = "K" if self.unit == "K" else "°C"
         for i, p in enumerate(self.res.peaks, 1):
             x = p.t
-            y = float(c_to_unit(p.temp_c, self.unit))
+            if y_disp is not None and len(y_disp) == self.t.size:
+                y = float(np.interp(x, self.t, y_disp))
+            else:
+                y = float(c_to_unit(p.temp_c, self.unit))
             dot = pg.ScatterPlotItem(
                 [x], [y], size=9, brush=pg.mkBrush("#1f6feb"),
                 pen=pg.mkPen("#ffffff", width=1.2))
             self.plot.addItem(dot)
             self._markers.append(dot)
 
-            unit_sym = "K" if self.unit == "K" else "°C"
             txt = pg.TextItem(
                 f"M{_sub(i)} ({x:.3f} s, {y:.2f} {unit_sym})",
                 color="#1f6feb", anchor=(0.0, 1.2))
@@ -370,7 +378,9 @@ class ResultWindow(QMainWindow):
         # 延伸线让读者一眼看出这条横线管的是哪段时间，而不是悬在空中。
         bounds = sorted({float(iv.t0) for iv in self.res.intervals}
                         | {float(iv.t1) for iv in self.res.intervals})
-        ext_bottom = y_line - span * 0.10
+        # 延伸线只到"峰顶之上"，不伸进曲线区：原来伸到 y_line − 0.10·span
+        # （约等于峰顶高度），正好横穿峰点与曲线，看着像标注线插进数据里。
+        ext_bottom = y_line - tick_h * 2.0
         for xx in bounds:
             tick = pg.PlotDataItem(
                 [xx, xx], [y_line - tick_h, y_line + tick_h],
