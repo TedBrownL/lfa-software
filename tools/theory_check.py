@@ -46,7 +46,11 @@ def main() -> int:
     print("A. 合成数据：已知 α、k，看能不能算回来")
     print("=" * 68)
 
-    r, alpha, k, P, t0 = 10e-3, 4.0e-6, 16.0, 2000.0, 0.1
+    # P 取 40000 W/m（不是最初的 2000）：二维线源模型的峰值温升与 P 成正比，
+    # P=2000 时峰温升只有 0.059 °C，低于 MIN_PEAK_RISE_C（0.10 °C）的绝对下限，
+    # 会被闸门正确地拒绝——那是"信号太弱"，不是代码有问题。合成数据要检验的是
+    # 算法，所以必须给足信号，与下面 P_noisy 的处理一致。
+    r, alpha, k, P, t0 = 10e-3, 4.0e-6, 16.0, 40000.0, 0.1
     t, y = synth(r, alpha, k, P, t0)
     print(f"  真值：r={r*1e3:g}mm α={alpha*1e6:.2f} mm²/s k={k:g} W/(m·K) "
           f"P={P:g} W/m t₀={t0:g}s")
@@ -83,8 +87,11 @@ def main() -> int:
           f"{res2.alpha_mm2_s:.3f} mm²/s（峰温升 {res2.dtheta_peak:.2f} °C）")
 
     print("\n  微峰（信噪比约 1）：必须拒绝，不能拿噪声反解出漂亮的 α")
-    t3, y3 = synth(r, alpha, k, P, t0, noise=0.05)
-    res3 = th.analyze_thermal(t3, y3, r, thick, t0, P * thick)
+    # 这里必须用**弱**信号：P=2000 W/m 时峰温升约 0.059 °C，配 σ=0.05 的
+    # 噪声，SNR≈1.2，两条闸门都该拒绝。不能沿用上面的 P（已提到 40000）。
+    P_weak = 2000.0
+    t3, y3 = synth(r, alpha, k, P_weak, t0, noise=0.05)
+    res3 = th.analyze_thermal(t3, y3, r, thick, t0, P_weak * thick)
     check(not res3.ok, "拒绝计算", res3.reason[:56])
     check(res3.alpha_m2_s == 0.0 and res3.k_w_mk == 0.0,
           "拒绝时不留下假的 α/k",

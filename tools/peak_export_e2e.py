@@ -28,7 +28,12 @@ from lfa import result_export as rx                             # noqa: E402
 from lfa.experiment import ExperimentConfig                     # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ZP = os.path.join(HERE, "data", "result_realshot.zip")
+# 选 data/result_20261201_230614.zip（铝，0.2 s）：它的模型峰 0.37 s 落在
+# 4:1 截取窗口 [-0.11, 0.46] 内，所以 PNG 里一定会有拟合峰空心标记。
+# 不能用 result_realshot.zip：那份是 0.1 s 铝片的最新真机数据，模型峰
+# 1.28 s 落在窗口 [-0.21, 0.85] 之外，按设计本就不画拟合峰标记，
+# 拿它测"有拟合峰"会得到假失败。
+ZP = os.path.join(HERE, "data", "result_20261201_230614.zip")
 OUT = os.path.join(HERE, "data", "_e2e_peak.zip")
 
 fail = []

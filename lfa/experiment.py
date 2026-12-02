@@ -39,9 +39,27 @@ DEFAULT_DENSITY = 7900.0
 #: 所以这个值直接进入 k 的绝对值。取 0.5 mm：当前实验用的样品就是这个厚度。
 DEFAULT_THICKNESS_MM = 0.5
 
-#: 判定「没有明显温升特征」的阈值（°C）。CT4ML 分辨率 0.1 °C，
-#: 真实 LFA 温升通常远大于此，因此 0.5 K 足以区分"没测到东西"与"测到了"。
-MIN_RISE_C = 0.5
+#: 判定「没有明显温升特征」的阈值（°C）。参照点是**零点前的基线**，
+#: 不是全程极差。
+#:
+#: 为什么改成基线参照：原先 ``rise = p99.5(sm) − p0.5(sm)`` 量的是整段数据的
+#: 极差，16 s 里缓慢的热漂移（实测每秒约 0.01 °C）会累积成 0.2~0.7 °C 的
+#: "假温升"，只能靠一条很高的绝对线（0.5 °C）把它挡住。代价是小温升被误杀：
+#: 实测铝片 0.1 s 脉冲的真实温升 0.322 °C（曲线从 25.11 冲到 25.42 再回落，
+#: 人眼一目了然），却被判成"实验未开始"。
+#:
+#: 改用量纲正确的量后，阈值有了分布依据。在 13 份真机数据的**平稳段**
+#: （峰后 2.5 s 起）内随机放置零点 780 次，同一统计量的分布是：
+#:   中位 0.003 °C，p95 0.024，p99 0.036，最大 0.068。
+#: 取 0.10 °C ≈ 零假设最大值的 1.5 倍，既能挡住漂移与噪声，
+#: 又放得过 0.32 °C 这种真实小温升（4.7 倍于零假设最大值）。
+MIN_RISE_C = 0.10
+
+#: 极性判定的余量（°C）：只有"向下凹陷"明显超过"向上凸起"这么多，才算
+#: 曲线的主要形态是下陷（遮挡挡住辐射），而不是升温。
+#: 它和 :data:`MIN_RISE_C` 语义不同，不能共用一个常量：前者问"有没有抬升"，
+#: 后者问"抬升和下陷谁占主导"。
+POLARITY_MARGIN_C = 0.05
 
 #: 结果窗口的截取比例：峰前 : 峰后 = 4 : 1
 TAIL_RATIO = 4.0
@@ -405,6 +423,40 @@ def _has_valley(y_d: np.ndarray, i: int, j: int,
     return valley <= min(float(y_d[lo]), float(y_d[hi])) - frac * min(h_lo, h_hi)
 
 
+def _baseline_rise(t: np.ndarray, sm: np.ndarray) -> tuple[float, float | None]:
+    """以零点前基线为参照的抬升量 ``(rise, base)``，单位 °C。
+
+    定义：``基础段中位数 → 零点后峰值``。
+
+    为什么不是整段极差：漂移在整段极差里会累积（16 s × 0.01 °C/s ≈ 0.16 °C，
+    实测可达 0.7 °C），而那并不是激光加热造成的。基线参照把这个公共抬升
+    抵消掉，量出来的才是脉冲本身贡献的温升。
+
+    基线取**零点前**那段（预采集），它本来就是为"升温了多少"提供本底
+    参照而存在的。没有零点前数据（早期无触发版本）时退回"起始 10% 段的
+    中位数"——那时零点就在数据起点，效果相同。
+    """
+    n = sm.size
+    if n < 10:
+        return 0.0, None
+
+    pre = t < 0.0
+    n_pre = int(pre.sum())
+    # 基线至少要有一小段，且点在平滑窗之外，免得把升温沿混进基线
+    if n_pre >= max(12, n // 200):
+        base = float(np.median(sm[pre]))
+        post = ~pre
+    else:
+        head = max(10, n // 10)
+        base = float(np.median(sm[:head]))
+        post = np.ones(n, dtype=bool)
+
+    if not post.any():
+        return 0.0, base
+    peak = float(np.max(sm[post]))
+    return peak - base, base
+
+
 def _rise_smooth_width(t: np.ndarray, y: np.ndarray) -> int:
     """判断"有没有温升"时用的平滑宽度。
 
@@ -609,37 +661,44 @@ def analyze(t: np.ndarray, temp: np.ndarray,
     # 基线不能算进 AM，否则 AM 里大半是平的，截出来的图看不出升温沿。
     t_a_lab = max(t_a, 0.0)
 
-    # ---- 温升幅度：必须是"成形的抬升"，不是极端分位数之差 ----
-    # 最初用 p99.5 - p0.5。真机上栽了跟头：静止物体的 3.3 万个样本里，
-    # 这个差值稳定测出 0.70 °C，而曲线其实完全平坦（均值 22.12~22.15），
-    # 差别全部来自 0.1 °C 的量化噪声尾部。于是"没遮挡"也被判成有温升。
+    # ---- 温升幅度：以零点前基线为参照的抬升量 ----
+    # 历史教训（两步都踩过）：
+    #   1. 最初用 p99.5 − p0.5 于**原始**数据。真机静止物体的 3.3 万个样本里
+    #      这个差值稳定测出 0.70 °C，而曲线其实完全平坦——全是 0.1 °C 量化
+    #      噪声的尾部。于是"没遮挡"也被判成有温升。
+    #   2. 改为在**平滑**曲线上取同样的极差。噪声尾部被压掉了，但极差仍然
+    #      是**整段**极差：16 s 内每秒约 0.01 °C 的缓慢热漂移会累积成
+    #      0.2~0.7 °C，依旧不是温升。只能靠一条高阈值（0.5 °C）硬挡，
+    #      结果把真实的小温升一并挡掉——铝片 0.1 s 脉冲、温升 0.322 °C 的
+    #      数据被判成"实验未开始"，而人眼在图上看得一清二楚。
     #
-    # 正确做法：先平滑掉噪声，再取幅度。平滑后如果还有明显的抬升，
-    # 那才是真实的温升；纯噪声被平滑后起伏会落到噪声水平以下。
+    # 现在量的是物理上正确的那个差：**零点前基线 → 零点后峰值**。
+    # 漂移在这个量上几乎不体现（它同时抬高基线两侧），零假设采样 1560 次
+    # 的最大值只有 0.068 °C；真实小温升 0.322 °C 则有 4.7 倍余量。
     raw = np.asarray(temp, dtype=np.float64)
     sigma = robust_sigma(raw)                       # 单点噪声 σ
     smooth_w = _rise_smooth_width(t, raw)
     sm = boxcar(raw, smooth_w)
-    # 平滑掉量化噪声后，曲线的"总抬升幅度"才是真实温升。
-    # 不平滑直接取 p99.5-p0.5 会把噪声尾部算进来：真机静止物体 3.3 万点
-    # 上该值稳定测出 0.70 °C，而实际曲线完全平坦（均值 22.12~22.15）。
-    rise = float(np.percentile(sm, 99.5) - np.percentile(sm, 0.5))
+    rise, base_level = _baseline_rise(t, sm)
     res.delta_t = rise
     res.noise_c = float(sigma)
     # 幅度相当于多少个单点噪声 σ。这是个朴素、可解释的量：
     # 真机静止物体约 1.3σ（0.14/0.10），真实温升是几十到上百 σ。
     res.rise_snr = rise / sigma if sigma > 0 else 0.0
 
-    # 判据只有一条硬线：平滑后的抬升必须超过绝对下限。
+    # 判据只有一条硬线：以基线为参照的抬升必须超过下限。
     # 之所以不再叠加信噪比闸门——试过两种定义（÷√w 理论白噪声、
     # ÷二阶差分残余），都在真机上给出了没有物理意义的数字
     # （纯噪声也能算出"SNR 200+"），反而比单看幅度更容易误导。
     if not np.isfinite(rise) or rise < MIN_RISE_C:
         res.ok = False
-        res.reason = (
-            f"未检测到明显温升（平滑后幅度 {rise:.2f} °C，"
-            f"仅约 {res.rise_snr:.1f} 倍噪声 σ={sigma:.2f} °C，"
-            f"阈值 {MIN_RISE_C} °C），判定实验实际未开始")
+        if base_level is None:
+            res.reason = "数据缺少零点前的基线段，无法判断温升幅度"
+        else:
+            res.reason = (
+                f"未检测到明显温升（相对零点前基线 {base_level:.2f} °C 的"
+                f"最大抬升 {rise:.2f} °C，约 {res.rise_snr:.1f} 倍噪声 "
+                f"σ={sigma:.2f} °C，阈值 {MIN_RISE_C} °C），判定实验实际未开始")
         return res
 
     # ---- 极性检查：必须是"升温"，不能是"下陷" ----
@@ -669,7 +728,7 @@ def analyze(t: np.ndarray, temp: np.ndarray,
         base = min(float(np.median(head)), float(np.median(sm)))
         up = float(np.percentile(sm, 99.5) - base)
         dn = float(base - np.percentile(sm, 0.5))
-        if dn > up + MIN_RISE_C:
+        if dn > up + POLARITY_MARGIN_C:
             dip_t = float(t[int(np.argmin(sm))])
             lowest = float(np.min(sm))
             res.ok = False

@@ -123,9 +123,19 @@ def main() -> int:
     run("  0.8 °C / σ0.15", t, y, 1, True, 1)
 
     print("[E] 手动遮挡：温升过小应判异常")
-    t, y = form_a(n_pulse=1, rise=0.2, noise=0.10)
+    # 判据在 2026-12-02 放宽（MIN_RISE_C 0.5→0.10，且改为以零点前基线为参照）。
+    # 原来这里用 rise=0.2，实测 ΔT=0.16——那已经**高于**新阈值，是一条人眼
+    # 确实能分辨的温升，不该再判异常。要检验"信号太弱"，得给更小的信号：
+    # rise=0.10 → ΔT≈0.08，低于 0.10 的绝对下限，同时也低于噪声起伏。
+    t, y = form_a(n_pulse=1, rise=0.10, noise=0.10)
     r = ex.analyze(t, y, ExperimentConfig(pulse_count=1, pulse_width_s=0.5))
-    check(not r.ok, "  0.2 °C 判异常", f"ΔT={r.delta_t:.2f}")
+    check(not r.ok, "  0.10 °C 判异常", f"ΔT={r.delta_t:.3f}")
+
+    # 反向保护：0.2 °C（ΔT≈0.16）必须判为**有温升**，不能被误杀——
+    # 这正是本轮修改要解决的问题（铝片 0.1 s 真实温升只有 0.32 °C）。
+    t, y = form_a(n_pulse=1, rise=0.2, noise=0.10)
+    r2 = ex.analyze(t, y, ExperimentConfig(pulse_count=1, pulse_width_s=0.5))
+    check(r2.ok, "  0.2 °C 不再被误判为异常", f"ΔT={r2.delta_t:.3f}")
 
     print("[F] 真机静止数据（0.1 °C 量化 + σ≈0.105，模拟 Optris 实测）")    # 这一组对应本轮真机上踩到的坑：不平滑时 p99.5-p0.5 会稳定测出 0.70 °C，
     # 把完全静止的物体判成"有温升"。量化步长 0.1 °C 与真机一致。
