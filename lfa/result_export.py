@@ -130,9 +130,12 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
 
     if res.ok:
         px, py = [], []
+        # 从**画出的折线**（envelope 抽稀后）插值：标记点必须落在屏幕/图上
+        # 那条线上，而不是落在未抽稀的平滑曲线上——两者在峰顶附近可差
+        # 0.6% 纵轴跨度（实测 3 脉冲、平滑度 1.0 时 8.6e-3 °C）。
         for p in res.peaks:
             px.append(p.t)
-            py.append(float(p.temp_c + (273.15 if unit == "K" else 0.0)))
+            py.append(float(np.interp(p.t, xs, ys)))
         if px:
             ax.plot(px, py, linestyle="none", marker="o", markersize=8,
                     markerfacecolor="#1f6feb", markeredgecolor="white",
@@ -149,14 +152,36 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
                 # 会顶出图幅（实测 M₃ 的框右端到 2410 px，图宽 2400）。
                 x0, x1 = ax.get_xlim()
                 near_right = (x - x0) / max(x1 - x0, 1e-9) > 0.82
-                # 奇偶两档：偶数号抬高一档（数据坐标里的固定高度差）
-                lift = span_y * (0.055 if i % 2 == 0 else 0.012)
+                # 奇偶两档：偶数号抬高一档（数据坐标里的固定高度差）。
+                #
+                # 两档的间距必须大于**一个文字行高**，否则贴着看仍然重叠：
+                # 实测 5 脉冲时 M₅ 靠近右边界、文字翻到左侧（宽 283 px），
+                # 与 M₄ 的框横向交叠 161 px，而原来的 0.043 跨度 ≈ 41 px
+                # 只比 27 px 的行高多出十几像素，噪声一来就压上 2 px。
+                # 抬到 0.075 跨度后净空约 33 px。
+                lift = span_y * (0.075 if i % 2 == 0 else 0.012)
                 ax.annotate(
                     txt, xy=(x, yy + lift),
                     xytext=(-8, 4) if near_right else (6, 4),
                     textcoords="offset points",
                     ha="right" if near_right else "left",
                     fontsize=9, color="#1f6feb")
+
+        # 拟合曲线的峰：空心标记，只作对照，不参与区间与截取。
+        # M 是实测曲线的峰，模型峰与之常不重合（实测最多差 3.7 s），两者
+        # 并列画出来，读者能直接判断模型是否复现了这条曲线。
+        if thermal is not None and thermal.fit.ok:
+            fm = float(thermal.fit.t_peak_model)
+            if float(t[0]) <= fm <= float(t[-1]):
+                fy = float(np.interp(fm, xs, ys))
+                ax.plot([fm], [fy], linestyle="none", marker="o", markersize=10,
+                        markerfacecolor="none", markeredgecolor="#1f6feb",
+                        markeredgewidth=1.6, zorder=6,
+                        label="模型峰（拟合）")
+                ax.annotate(f"拟合峰 ({fm:.3f} s, {fy:.2f} {unit_sym})",
+                            xy=(fm, fy), xytext=(6, -12),
+                            textcoords="offset points", ha="left",
+                            fontsize=9, color="#1f6feb")
 
         # 区间横线：与界面完全同一套排布（全部同高，分段 + 共享端头）
         if rows:

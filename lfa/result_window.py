@@ -71,6 +71,9 @@ class ResultWindow(QMainWindow):
             keep = np.ones(self.t_all.size, dtype=bool)
         self.t = self.t_all[keep]
         self.temp = self.temp_all[keep]
+        #: 与 ``self.t`` 等长的、当前平滑度下的显示曲线（单位已换算）。
+        #: 峰点/拟合峰标注的纵坐标都从这里插值，标记点因此永远落在线上。
+        self._smooth_disp = np.asarray(c_to_unit(self.temp, self.unit), dtype=float)
 
         # 热物性：用**未截取**的全段数据算（截取只影响显示，不该影响
         # 峰时刻与基线的求解——截窗口是按峰定的，用它算峰会自我实现）。
@@ -176,6 +179,9 @@ class ResultWindow(QMainWindow):
             pen=pg.mkPen("#1f6feb", width=1.2, style=Qt.PenStyle.DashLine))
         self._markers: list = []
         self._bands: list = []
+        #: 拟合峰的空心标记与文字，与实测峰点分开存——两者语义不同，
+        #: 混在一起会让"标记数 = 峰数"这类检查失效。
+        self._fit_markers: list = []
         # 零点竖虚线：横轴 0 = 激光脉冲真正开始的时刻。左侧是开火前的基线。
         self._zero_line = pg.InfiniteLine(
             angle=90, movable=False,
@@ -262,6 +268,9 @@ class ResultWindow(QMainWindow):
         level = self.sl_smooth.value() / 100.0
         y = ex.smooth_series(self.temp, level)
         y_disp = c_to_unit(y, self.unit)
+        # 与 self.t 等长的平滑曲线：峰点标注的纵坐标从这里插值，
+        # 保证标记点必然落在画出的线上（抽稀后的显示数组不能用于插值）。
+        self._smooth_disp = y_disp
 
         width = max(int(self.plot.getViewBox().width()), 300)
         xs, ys = envelope(self.t, y_disp, width * 2)
@@ -312,15 +321,22 @@ class ResultWindow(QMainWindow):
         if ys is None or not len(ys):
             return
         lo, hi = float(np.min(ys)), float(np.max(ys))
+        # 拟合峰的空心标记可能落在曲线之上（模型峰更高时），必须一起框进纵轴，
+        # 否则标记被裁到画面外，看起来像"没画"。
+        fpeak = self._fit_peak_x()
+        if fpeak is not None:
+            fpeak_y = self._curve_y_at(fpeak)
+            lo, hi = min(lo, fpeak_y), max(hi, fpeak_y)
         n_rows = min(len(self.res.intervals), ex.MAX_BANDS) if self.res.ok else 0
         ylo, yhi, _ = ex.band_layout(lo, hi, n_rows)
         vb.setYRange(ylo, yhi, padding=0)
 
     def _draw_annotations(self) -> None:
-        for item in self._markers + self._bands:
+        for item in self._markers + self._bands + self._fit_markers:
             self.plot.removeItem(item)
         self._markers = []
         self._bands = []
+        self._fit_markers = []
 
         if not self.res.ok:
             return
@@ -330,14 +346,16 @@ class ResultWindow(QMainWindow):
         # 曲线在该时刻的值——这就是"把峰时间对过去、取平滑后曲线的交点"。
         # 这样滑动滑条时点始终贴在线上；若沿用分析时的峰高，滑条一动点就会
         # 和曲线脱开（实测 level 0→0.5 峰高差 1.6%，肉眼可见点浮在线外）。
-        y_disp = self._curve.yData
+        #
+        # 纵坐标必须从**同一条平滑曲线**（``self._smooth_disp``）插值，不能用
+        # 显示数组 ``self._curve.yData``：后者经过 ``envelope`` 抽稀，点数与
+        # ``self.t`` 不等，拿它和 ``self.t`` 配对趋势上是错的（早期就是这么写的，
+        # 于是永远走 else 分支、退回固定的 ``p.temp_c``，滑条一动点就浮出线外）。
+        y_curve = self._smooth_disp
         unit_sym = "K" if self.unit == "K" else "°C"
         for i, p in enumerate(self.res.peaks, 1):
             x = p.t
-            if y_disp is not None and len(y_disp) == self.t.size:
-                y = float(np.interp(x, self.t, y_disp))
-            else:
-                y = float(c_to_unit(p.temp_c, self.unit))
+            y = self._curve_y_at(x, y_curve)
             dot = pg.ScatterPlotItem(
                 [x], [y], size=9, brush=pg.mkBrush("#1f6feb"),
                 pen=pg.mkPen("#ffffff", width=1.2))
@@ -352,6 +370,61 @@ class ResultWindow(QMainWindow):
             self.plot.addItem(txt)
             self._markers.append(txt)
 
+        # ---- 拟合曲线的峰：空心标记，只作对照，不参与区间与截取 ----
+        # M 是**实测**曲线的峰，模型峰的横坐标往往与之不同（实测最多差 3.7 s）。
+        # 两者画在图上并列，读者一眼能看出模型是否真的复现了这条曲线；
+        # 但区间线（AM₁ / M₁B′）仍按实测峰划分——截取窗口的定义基于实测峰，
+        # 若跟着模型峰走，同一段数据会因为一次拟合的成败而截出不同窗口。
+        fpeak = self._fit_peak_x()
+        if fpeak is not None:
+            fy = self._curve_y_at(fpeak, y_curve)
+            ring = pg.ScatterPlotItem(
+                [fpeak], [fy], size=11, brush=pg.mkBrush(None),
+                pen=pg.mkPen("#1f6feb", width=1.6))
+            self.plot.addItem(ring)
+            self._fit_markers.append(ring)
+
+            ftxt = pg.TextItem(
+                f"拟合峰 ({fpeak:.3f} s, {fy:.2f} {unit_sym})",
+                color="#1f6feb", anchor=(0.0, -0.45))
+            ftxt.setFont(QFont("Microsoft YaHei", 8))
+            ftxt.setPos(fpeak, fy)
+            self.plot.addItem(ftxt)
+            self._fit_markers.append(ftxt)
+
+        self._draw_bands()
+
+    def _curve_y_at(self, x: float, fallback=None) -> float:
+        """**画出来的那条折线**在横坐标 ``x`` 处的值。
+
+        必须从折线（``_curve.xData/yData``）插值，而不是从等间隔的平滑曲线：
+        折线经过 ``envelope`` 抽稀，是屏幕上真正被绘制的东西。二者在峰顶附近
+        可差 0.6% 纵轴跨度（实测 3 脉冲、平滑度 1.0 时 8.6e-3 °C），足以让
+        标记点肉眼可见地偏离曲线。标注要求"点标在线上"，所以以折线为准。
+        """
+        xs = self._curve.xData
+        ys = self._curve.yData
+        if xs is not None and ys is not None and len(xs) > 1:
+            return float(np.interp(x, np.asarray(xs, dtype=float),
+                                   np.asarray(ys, dtype=float)))
+        if fallback is not None:
+            return float(np.interp(x, self.t, fallback))
+        return float(np.interp(x, self.t, self._smooth_disp))
+
+    def _fit_peak_x(self) -> float | None:
+        """拟合曲线的峰时刻；没有可用拟合时为 None。
+
+        ``fit.t_peak_model`` 只对**第一个**脉冲有意义：它是整条曲线的模型峰，
+        多脉冲时模型只描述单脉冲，后面几个脉冲的峰不适用。
+        """
+        f = self.thermal.fit
+        if not (f.ok and f.t_peak_model > 0 and self.t.size > 2):
+            return None
+        if f.t_peak_model < float(self.t[0]) or f.t_peak_model > float(self.t[-1]):
+            return None
+        return float(f.t_peak_model)
+
+    def _draw_bands(self) -> None:
         # ---- 区间标注：图像上侧一条等高横线 + 分段端头 + 标签 ----
         if not self.res.intervals:
             return
@@ -360,6 +433,12 @@ class ResultWindow(QMainWindow):
         if ys is None or not len(ys):
             return
         lo, hi = float(np.min(ys)), float(np.max(ys))
+        # 与 _apply_full_view 用同一对边界（含拟合峰），否则横线的高度
+        # 按曲线算、纵轴按含标记的范围算，两者会错位。
+        fpeak = self._fit_peak_x()
+        if fpeak is not None:
+            fy_b = self._curve_y_at(fpeak)
+            lo, hi = min(lo, fy_b), max(hi, fy_b)
         span = max(hi - lo, 1e-9)
         rows = ex.band_layout(lo, hi, len(self.res.intervals))[2]
         y_line = rows[0]                      # 所有横线同高

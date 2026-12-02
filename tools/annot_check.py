@@ -99,12 +99,16 @@ def main() -> int:
     print("[2b] 横线不与峰点 M 的坐标文字重叠")
     # M 标注用 anchor=(0,1.2) 挂在峰点上方，占约 9pt 高。
     # 把它的上边界换算成数据坐标，与横线的下边界（含端头）比较。
+    # 峰点的纵坐标随平滑度变化（现在从平滑曲线插值），所以这里取**实际画出的
+    # 标记点**位置，而不是分析时存下的 p.temp_c——后者是 level=0.5 的定值，
+    # 滑条一动就对不上了。
     vb = rw.plot.getViewBox()
     px_per_y = vb.height() / max(cy1 - cy0, 1e-9)      # 像素 / 数据单位
     text_px = 12.0                                     # 8pt 文字 + 余量
     overlap_ok = True
-    for i, p in enumerate(rw.res.peaks, 1):
-        py = float(c_to_unit(p.temp_c, rw.unit))
+    dots = [it for it in rw._markers if isinstance(it, pg.ScatterPlotItem)]
+    for i, dot in enumerate(dots, 1):
+        py = float(dot.getData()[1][0])
         text_top = py + (text_px + text_px * 0.2) / px_per_y
         y_line = y_vals[0]
         tick_h = (float(np.max(rw._curve.yData))
@@ -120,7 +124,13 @@ def main() -> int:
     print("[3] 峰点标记都在视图内")
     import pyqtgraph as pg
     dots = [it for it in rw._markers if isinstance(it, pg.ScatterPlotItem)]
-    check(len(dots) == 2, "峰点标记数 = 峰数", f"{len(dots)}")
+    check(len(dots) == len(rw.res.peaks), "峰点标记数 = 峰数",
+          f"{len(dots)} vs {len(rw.res.peaks)}")
+    # 拟合峰是**另一类**标记（空心），必须与实测峰分开存，否则上面的计数失效
+    fit_dots = [it for it in rw._fit_markers
+                if isinstance(it, pg.ScatterPlotItem)]
+    print(f"    拟合峰标记：{len(fit_dots)} 个（对照用，不参与区间）")
+    check(len(fit_dots) <= 1, "拟合峰标记至多一个", str(len(fit_dots)))
 
     print("[4] 默认平滑度 0.5")
     check(rw.sl_smooth.value() == 50, "滑条默认 50", str(rw.sl_smooth.value()))
