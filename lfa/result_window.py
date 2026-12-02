@@ -35,6 +35,16 @@ from .store import envelope
 #: "不歪曲形状"之间比较平衡，也符合导出的 PNG 的要求。
 DEFAULT_SMOOTH = 0.5
 
+#: 是否给「算出来了但吻合度不够」的结果着**黄色**。
+#:
+#: 现在关着，因为当前真实数据的残差普遍在 6~16%，绿色（残差 ≤5% 且峰时刻
+#: 偏差 ≤10%）几乎不可能出现，满屏黄色会让人分不清"算错了"和"算出来了
+#: 但不够准"。关掉后这类结果按默认配色显示，α/k 与全部诊断文字照旧给出——
+#: 只是不再整块变黄。红色（算不出来）与绿色（可信）不受这个开关影响。
+#:
+#: 等实验优化到多数结果能进绿区，把它改回 True 即可恢复黄色提醒。
+SHOW_YELLOW_WARN = False
+
 
 def c_to_unit(temp_c, unit: str):
     return np.asarray(temp_c) + 273.15 if unit == "K" else np.asarray(temp_c)
@@ -212,7 +222,8 @@ class ResultWindow(QMainWindow):
                 else:
                     lines.append(f"（峰前 : 峰后 = {ex.TAIL_RATIO:g} : 1）")
             self.lbl_result.setStyleSheet(
-                "color:#b8860b;font-weight:600;" if self.res.window_clamped
+                "color:#b8860b;font-weight:600;"
+                if (self.res.window_clamped and SHOW_YELLOW_WARN)
                 else "color:#1a7f37;font-weight:600;")
         else:
             lines = ["⚠ 实验异常", self.res.reason,
@@ -226,26 +237,46 @@ class ResultWindow(QMainWindow):
 
         单独一个数字会骗人：峰点能对上、整条曲线对不上是实测里真实出现过的
         情况（见 :mod:`lfa.theory` 的模块注释），所以这里总是把诊断信息
-        一并列出，吻合度不佳时整块标红。
+        一并列出。
+
+        配色分三级（``SHOW_YELLOW_WARN`` 控制中间一级是否着色）：
+
+        * **绿色**——模型被判定为可信（``fit.good``：残差与峰时刻偏差都在限内）。
+        * **黄色**——算出来了、但吻合度不够，只当量级参考。
+        * **红色**——算不出来（信噪比不足、峰时刻病态、α 发散等）。
+
+        黄色一级目前**不着色**（文字仍逐条列出，只是颜色与绿色相同）：
+        现阶段真实数据的残差普遍在 6~16%，绿色几乎不可能出现，满屏黄色会
+        让人分不清"算错了"和"算出来了但不够准"。等实验优化到多数能进绿区
+        再把它打开——那时黄色才真正代表"这次比平时差"。
         """
         r = self.thermal
         if not r.ok:
+            # 红色：算不出来。逻辑与配色都不受 SHOW_YELLOW_WARN 影响。
             self.lbl_thermal.setText(f"⚠ 无法计算\n{r.reason}")
             self.lbl_thermal.setStyleSheet("color:#c0392b;")
             self.chk_fit.setEnabled(False)
             self.chk_fit.setChecked(False)
             return
 
-        lines = [
-            f"热扩散系数 α = {r.alpha_mm2_s:.3f} ± {r.alpha_err * 1e6:.3f} mm²/s",
-            f"导热系数 k = {r.k_w_mk:.2f} ± {r.k_err:.2f} W/(m·K)",
-            f"峰值温升 Δθ = {r.dtheta_peak:.3f} °C @ {r.t_peak_s:.3f} s",
-        ]
+        lines = []
+        if r.alpha_ok:
+            lines.append(
+                f"热扩散系数 α = {r.alpha_mm2_s:.3f} ± "
+                f"{r.alpha_err * 1e6:.3f} mm²/s")
+        else:
+            # α 发散时不给数字（给了会被当成测量值引用），只说明"没有"。
+            lines.append("热扩散系数 α = 不可用（峰时刻贴近脉宽，反解发散）")
+        lines.append(
+            f"导热系数 k = {r.k_w_mk:.2f} ± {r.k_err:.2f} W/(m·K)"
+            + ("" if r.alpha_ok else "（仅幅度信息，当量级参考）"))
+        lines.append(
+            f"峰值温升 Δθ = {r.dtheta_peak:.3f} °C @ {r.t_peak_s:.3f} s")
         if r.t_rise_s > 0:
             lines.append(f"遮挡过渡 = {r.t_rise_s * 1e3:.0f} ms"
                          f"（占脉宽 {r.t_rise_s / r.t0_s * 100:.0f}%，"
                          f"已计入 α/k）")
-        if r.t_plateau[1] > r.t_plateau[0]:
+        if r.alpha_ok and r.t_plateau[1] > r.t_plateau[0]:
             lines.append(f"峰顶平台 {r.t_plateau[0]:.2f}…{r.t_plateau[1]:.2f} s"
                          f"（α ±{r.alpha_plateau_err * 1e6:.2f} mm²/s）")
         if r.fit.ok:
@@ -254,9 +285,14 @@ class ResultWindow(QMainWindow):
         lines.append("")
         lines += ["· " + n for n in r.notes]
         self.lbl_thermal.setText("\n".join(lines))
-        good = r.fit.ok and r.fit.good
-        self.lbl_thermal.setStyleSheet(
-            "color:#1a7f37;" if good else "color:#b8860b;")
+        if r.trusted:
+            self.lbl_thermal.setStyleSheet("color:#1a7f37;")
+        elif SHOW_YELLOW_WARN:
+            self.lbl_thermal.setStyleSheet("color:#b8860b;")
+        else:
+            # 不算"好"但也不着色：数字照常给出，诊断逐条列出，
+            # 只是不让整块变黄（见本方法的文档字符串）。
+            self.lbl_thermal.setStyleSheet("")
         self.chk_fit.setEnabled(r.fit.ok)
 
     # ---------------- 绘制 ----------------

@@ -876,13 +876,17 @@ def _thermal_markdown(th) -> list[str]:
         "",
         "| 量 | 数值 |",
         "| --- | --- |",
-        f"| 热扩散系数 α | {th.alpha_mm2_s:.3f} ± {th.alpha_err * 1e6:.3f} mm²/s |",
-        f"| 导热系数 k | {th.k_w_mk:.2f} ± {th.k_err:.2f} W/(m·K) |",
+        ("| 热扩散系数 α | "
+         f"{th.alpha_mm2_s:.3f} ± {th.alpha_err * 1e6:.3f} mm²/s |"
+         if th.alpha_ok else
+         "| 热扩散系数 α | 不可用（峰时刻贴近脉宽，反解发散） |"),
+        f"| 导热系数 k | {th.k_w_mk:.2f} ± {th.k_err:.2f} W/(m·K)"
+        + ("" if th.alpha_ok else "（仅幅度信息，当量级参考）") + " |",
         f"| 峰值温升 Δθ_peak | {th.dtheta_peak:.3f} °C |",
         f"| 峰时刻 t_peak | {th.t_peak_s:.4f} s |",
         f"| 遮挡过渡 t_rise | {th.t_rise_s * 1e3:.0f} ms |",
     ]
-    if th.t_plateau[1] > th.t_plateau[0]:
+    if th.alpha_ok and th.t_plateau[1] > th.t_plateau[0]:
         out.append(
             f"| 峰顶平台（峰值 − 2·SE 以上） | {th.t_plateau[0]:.2f}…"
             f"{th.t_plateau[1]:.2f} s（α 因此 ±"

@@ -100,16 +100,22 @@ def main() -> int:
           f"α={bad2.alpha_mm2_s:.3f}")
     check(bad2.k_w_mk == 0.0, "k 为 0 而不是 nan/inf", str(bad2.k_w_mk))
 
-    print("\n  病态区：峰几乎贴着脉宽末尾时，α 反解必须被拒绝")
+    print("\n  病态区：峰几乎贴着脉宽末尾时，α 反解必须被拒绝"
+          "（但 k 仍要给出）")
     # 极快的升温（峰在脉宽结束附近）→ (1−u)(−ln(1−u))→0 → α 发散。
     # 实测里见过 929 mm²/s 这种比金刚石还高的数，必须判为不可用。
     fast = np.full(40000, 25.0)
     tp = np.arange(fast.size) / 6500.0
     fast += 2.0 * np.minimum(1.0, tp / 0.105) * np.exp(-tp / 0.3)
     bad3 = th.analyze_thermal(tp, fast, r, thick, t0, 2000.0)
-    check(not bad3.ok, "t_peak/t₀ 过小时拒绝计算", bad3.reason[:48])
-    check(bad3.alpha_mm2_s == 0.0, "拒绝时不留下假的 α 值",
-          str(bad3.alpha_mm2_s))
+    # 语义变更（2026-12-02）：以前整条结果判失败，现在只废掉 α、k 照常给出——
+    # k 只依赖峰值温升与形状因子，不依赖 α 的数值。
+    check(bad3.ok, "整体仍给出结果（不再整体拒绝）", bad3.reason[:48])
+    check(not bad3.alpha_ok, "α 被标记为不可用")
+    check(bad3.alpha_mm2_s == 0.0, "不留下假的 α 值", str(bad3.alpha_mm2_s))
+    check(np.isfinite(bad3.k_w_mk) and bad3.k_w_mk > 0,
+          "k 仍被算出", f"k={bad3.k_w_mk:.2f}")
+    check(not bad3.trusted, "trusted=False（不显示为可信）")
 
     print("\n" + "=" * 68)
     print("B. 真实数据：量级与诊断信息")

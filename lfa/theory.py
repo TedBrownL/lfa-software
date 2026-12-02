@@ -344,8 +344,30 @@ class ThermalResult:
     #: 峰顶平台的时间范围 (t_lo, t_hi)：平滑后温度在「峰值 − 2·SE」以上的那段
     t_plateau: tuple[float, float] = (0.0, 0.0)
     k_err: float = 0.0
+    #: α 是否可用。峰时刻贴到脉宽末尾（t_peak < 1.5·t0）或反解超过物理上限时
+    #: 为 False——此时 α 发散、没有物理意义，但 **k 仍然能算**：k 只依赖峰值
+    #: 温升与峰形状因子 G，不依赖 α 的数值（G 里用到的 A=r²/4α 恰好在
+    #: α 发散的方向上被 G 抵消）。两者可靠性必须分开记录，否则会因为
+    #: α 不可靠而白丢一个能用的 k。
+    #:
+    #: **只有 ``ok=True`` 时这个字段才有意义**：整体拒绝（信噪比不足等）
+    #: 时它保持默认 True，但不代表"α 可用"，而是"没走到那一步"。
+    alpha_ok: bool = True
+    #: α 不可用时，用它算 k 所采用的 A 的来源说明（诊断文字）
+    alpha_note: str = ""
     fit: CurveFit = field(default_factory=CurveFit)
     notes: list[str] = field(default_factory=list)
+
+    @property
+    def trusted(self) -> bool:
+        """α 与 k 是否都该被当成测量值。
+
+        必须同时满足：算得出来（``ok``）、α 没被弃用、曲线拟合判定为可信。
+        **只看 ``fit.good`` 不够**：α 发散时 fit 仍可能好（曲线拟合用的是
+        自由参数 A，与峰点法反解出的 α 是两条路），此时界面若显示绿色，
+        等于宣称一个并不存在的 α 可信。
+        """
+        return bool(self.ok and self.alpha_ok and self.fit.ok and self.fit.good)
 
 
 # --------------------------------------------------------------------------
@@ -661,40 +683,57 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
 
     # 病态区：峰几乎贴在脉宽末尾时，(1−u)·(−ln(1−u)) → 0 而 α 发散。
     # 这时公式会给出一个"算术上正确、物理上无意义"的数（实测见过 929 mm²/s，
-    # 比金刚石还高），必须拒绝，而不是让界面显示一个漂亮但假的结论。
+    # 比金刚石还高），必须拒绝 α，而不是让界面显示一个漂亮但假的结论。
+    #
+    # 但 **k 不能跟着一起丢**：k = P·G/(4π·Δθ)，G = E₁(A/t_p) − E₁(A/(t_p−t₀))，
+    # A = r²/(4α)。α 发散 ⇔ A→0，此时 G 也趋 0 但两者同阶，k 仍是有限值——
+    # 物理含义是"扩散太快，峰的形状不再含扩散信息，只剩幅度信息可用"。
+    # 所以 α 不可用时仍按同一组 (t_p, Δθ, P) 给出 k，只是不附带 α。
+    #
+    # 退化占位取 A = r²/(4·t_p)：病态区 t_p 与 t₀ 同量级，这是"峰时刻即扩散
+    # 时间"的自然估计；若直接令 A=0，shape() 恒为 0、G=0，k 会变成 nan。
     ratio = res.t_peak_s / t0
+    alpha_problem = ""
     if ratio < TPEAK_OVER_T0_MIN:
-        res.reason = (
+        alpha_problem = (
             f"峰时刻 {res.t_peak_s:.3f} s 只比脉宽 {t0:g} s 大 "
             f"{ratio:.2f} 倍（需要 > {TPEAK_OVER_T0_MIN:g} 倍）。此时曲线"
-            f"几乎没有扩散信息，α 的反解会发散——算出来的 "
-            f"{res.alpha_mm2_s:.1f} mm²/s 没有物理意义。"
-            f"请加大测温半径 r，或让样品升温更慢（更厚的样品、更低的功率）。")
+            f"几乎没有扩散信息，α 的反解会发散（算出来 "
+            f"{res.alpha_mm2_s:.1f} mm²/s，无物理意义），已弃用。"
+            f"k 仍按峰值温升给出，只能当量级参考。"
+            f"要恢复 α，请加大测温半径 r 或降低升温速度。")
+    elif res.alpha_m2_s > ALPHA_MAX:
+        alpha_problem = (
+            f"反解出的 α={res.alpha_mm2_s:.0f} mm²/s 超过已知最高值"
+            f"（金刚石约 1200 mm²/s），α 已弃用。k 仍按峰值温升给出，"
+            f"但请核对测温半径 r={radius_m * 1000:g} mm、脉宽 {t0:g} s、"
+            f"峰时刻 {res.t_peak_s:.3f} s。")
+
+    if alpha_problem:
+        res.alpha_ok = False
+        res.alpha_note = alpha_problem
         res.alpha_m2_s = 0.0
         res.alpha_mm2_s = 0.0
-        return res
-    if res.alpha_m2_s > ALPHA_MAX:
-        res.reason = (
-            f"反解出的 α={res.alpha_mm2_s:.1f} mm²/s 超过已知最高值"
-            f"（金刚石约 1200 mm²/s），说明输入参数或曲线不匹配："
-            f"请核对测温半径 r={radius_m * 1000:g} mm、脉宽 {t0:g} s、"
-            f"以及峰时刻 {res.t_peak_s:.3f} s 是否可信。")
-        res.alpha_m2_s = 0.0
-        res.alpha_mm2_s = 0.0
-        return res
+        res.alpha_err = 0.0
+        res.alpha_plateau_err = 0.0
+        A = radius_m ** 2 / (4.0 * res.t_peak_s)
 
     # ---- k：P 按单位厚度折算 ----
+    # k 只依赖峰值温升与形状因子 G，与 α 是否可用无关（见上面的注释），
+    # 所以这一段放在 alpha_problem 分支之外，α 弃用时 k 照常给出。
     res.P_w_m = laser_power_w * absorptivity / thickness_m
+    res.G = peak_gain(A, res.t_peak_s, t0, t_rise)
     res.k_w_mk, _ = k_from_peak(res.P_w_m, res.dtheta_peak, A,
                                 res.t_peak_s, t0, t_rise)
 
     # ---- 不确定度 ----
-    res.alpha_err = alpha_uncertainty(
-        radius_m, res.t_peak_s, res.alpha_m2_s,
-        dr=radius_m * rtol_r, dt=res.t_peak_s * 0.01)
-    # 平台分量与传播分量按平方和合成：前者来自"峰顶是平的"，后者来自
-    # "r、t 读得准不准"，是两件互不相干的事，不能简单相加。
-    res.alpha_err = float(np.hypot(res.alpha_err, res.alpha_plateau_err))
+    if res.alpha_ok:
+        res.alpha_err = alpha_uncertainty(
+            radius_m, res.t_peak_s, res.alpha_m2_s,
+            dr=radius_m * rtol_r, dt=res.t_peak_s * 0.01)
+        # 平台分量与传播分量按平方和合成：前者来自"峰顶是平的"，后者来自
+        # "r、t 读得准不准"，是两件互不相干的事，不能简单相加。
+        res.alpha_err = float(np.hypot(res.alpha_err, res.alpha_plateau_err))
     dP = res.P_w_m * float(np.hypot(rtol_abs, rtol_thick))
     res.k_err = k_uncertainty(
         res.k_w_mk, res.P_w_m, res.dtheta_peak, dP=dP,
@@ -715,6 +754,10 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
 def _diagnose(res: ThermalResult) -> list[str]:
     """把"该不该信这个数"的判断写成给人看的话。"""
     notes: list[str] = []
+    if not res.alpha_ok and res.alpha_note:
+        # α 弃用时要放在最前面：用户先看到"α 没有"，再看到 k 的数值，
+        # 才不会把 k 当成"α 可信"推导出来的结果。
+        notes.append(res.alpha_note)
     f = res.fit
     if not f.ok:
         notes.append(f"整条曲线拟合未完成：{f.reason}")
@@ -739,13 +782,17 @@ def _diagnose(res: ThermalResult) -> list[str]:
                 f"⚠ 模型峰时刻比实测{side} "
                 f"{abs(f.t_peak_model - f.t_peak_data):.2f} s"
                 f"（{abs(f.t_peak_dev) * 100:.0f}%），说明升温段的形状对不上。")
-        d_a = abs(f.alpha - res.alpha_m2_s) / max(res.alpha_m2_s, 1e-12)
-        if d_a > 0.15:
-            notes.append(
-                f"峰点法与曲线法的 α 相差 {d_a * 100:.0f}%"
-                "（峰点法只用一个点，曲线法用了整条曲线，两者不一致说明"
-                "曲线本身不完全是这个模型的样子）。")
-    if res.t_plateau[1] > res.t_plateau[0]:
+        # α 弃用时不能比"峰点法 vs 曲线法"：峰点法的 α 已经是 0，
+        # 相除会得到 1.3e11% 这种毫无意义的数字（实测出现过）。
+        if res.alpha_ok:
+            d_a = abs(f.alpha - res.alpha_m2_s) / max(res.alpha_m2_s, 1e-12)
+            if d_a > 0.15:
+                notes.append(
+                    f"峰点法与曲线法的 α 相差 {d_a * 100:.0f}%"
+                    "（峰点法只用一个点，曲线法用了整条曲线，两者不一致说明"
+                    "曲线本身不完全是这个模型的样子）。")
+    # 同理：α 弃用时这些量都是 0，会写出"±0%""±0.00 mm²/s"。
+    if res.alpha_ok and res.t_plateau[1] > res.t_plateau[0]:
         rel = res.alpha_plateau_err / max(res.alpha_m2_s, 1e-12)
         notes.append(
             f"峰顶是平的：{res.t_plateau[0]:.2f}…{res.t_plateau[1]:.2f} s 内"

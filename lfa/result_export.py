@@ -265,12 +265,16 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     # 也不占用纵轴空间——纵轴可以专心把曲线撑满。
     if thermal is not None:
         if thermal.ok:
-            txt = (f"$\\alpha$ = {thermal.alpha_mm2_s:.3f} ± "
-                   f"{thermal.alpha_err * 1e6:.3f} mm$^2$/s     "
+            # α 弃用时不能写 "α = 0.000"：那会被当成测量值引用。
+            a_txt = ((f"$\\alpha$ = {thermal.alpha_mm2_s:.3f} ± "
+                      f"{thermal.alpha_err * 1e6:.3f} mm$^2$/s")
+                     if thermal.alpha_ok else "$\\alpha$ 不可用")
+            txt = (f"{a_txt}     "
                    f"$k$ = {thermal.k_w_mk:.2f} ± {thermal.k_err:.2f} W/(m·K)"
+                   f"{'' if thermal.alpha_ok else '（量级参考）'}"
                    f"     $\\Delta\\theta_{{peak}}$ = {thermal.dtheta_peak:.3f} °C"
                    f" @ {thermal.t_peak_s:.3f} s")
-            if not (thermal.fit.ok and thermal.fit.good):
+            if not thermal.trusted:
                 txt += "     （模型与曲线存在系统性偏差，见结论）"
             fig.text(0.5, 0.042, txt, ha="center", va="center", fontsize=10.5,
                      color="#1f3b73",
