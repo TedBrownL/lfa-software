@@ -101,14 +101,19 @@ def main() -> int:
         check(dots_all_ok, "任意平滑度下标记都落在曲线上")
         check(on_peak_ok, "标记始终贴着峰顶")
 
-        # 拟合峰标记：必须也在曲线上
+        # 拟合峰标记：必须落在**拟合虚线**上（需求变更：标记跟着模型线，不跟实测线）
         fit_dots = [it for it in rw._fit_markers
                     if isinstance(it, pg.ScatterPlotItem)]
         if fit_dots:
             fx = float(fit_dots[0].getData()[0][0])
             fy = float(fit_dots[0].getData()[1][0])
-            d = abs(fy - curve_value_at(rw, fx))
-            check(d < 1e-6, "拟合峰标记也在曲线上", f"偏差 {d:.2e}")
+            fx_arr = np.asarray(rw._fit_curve.xData, dtype=float)
+            fy_arr = np.asarray(rw._fit_curve.yData, dtype=float)
+            d = abs(fy - float(np.interp(fx, fx_arr, fy_arr)))
+            check(d < 1e-9, "拟合峰标记落在拟合虚线上", f"偏差 {d:.2e}")
+            # 与实测线的距离只作参考输出（可以不为 0：模型峰和实测峰本就不同）
+            print(f"    （同一横坐标处实测线值 {curve_value_at(rw, fx):.4f}，"
+                  f"拟合线值 {fy:.4f}）")
             check(abs(fx - rw.thermal.fit.t_peak_model) < 1e-9,
                   "拟合峰横坐标 = fit.t_peak_model",
                   f"{fx:.4f} vs {rw.thermal.fit.t_peak_model:.4f}")
@@ -118,6 +123,20 @@ def main() -> int:
             m_times = [round(p.t, 9) for p in res.peaks]
             check(all(any(abs(m - b) < 1e-6 for b in bounds) for m in m_times),
                   "区间边界仍由实测峰决定，未被拟合峰取代")
+
+            # 关掉「叠加模型曲线」后，拟合峰标记必须一起消失（没有线可贴）
+            rw.chk_fit.setChecked(False)
+            app.processEvents()
+            left = [it for it in rw._fit_markers
+                    if isinstance(it, pg.ScatterPlotItem)]
+            check(len(left) == 0, "取消勾选后拟合峰标记被移除", f"剩 {len(left)}")
+            rw.chk_fit.setChecked(True)
+            app.processEvents()
+            back = [it for it in rw._fit_markers
+                    if isinstance(it, pg.ScatterPlotItem)]
+            check(len(back) == 1, "重新勾选后拟合峰标记恢复", f"{len(back)}")
+        else:
+            check(rw.chk_fit.isChecked(), "无拟合峰标记时勾选框应为未选中状态")
         rw.close()
         app.processEvents()
 

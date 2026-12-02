@@ -122,8 +122,18 @@ if hollow:
     check(abs(hx - thr.fit.t_peak_model) < 1e-9,
           "空心标记横坐标 = fit.t_peak_model",
           f"{hx:.4f} vs {thr.fit.t_peak_model:.4f}")
-    check(abs(hy - float(np.interp(hx, cx, cy))) < 1e-9,
-          "空心标记也落在折线上", f"{hy:.4f}")
+    # 拟合峰标记必须落在**拟合虚线**上（需求变更），不再比对实测折线。
+    fitline = next((ln for ln in ax.lines
+                    if len(ln.get_data()[0]) > 100
+                    and ln.get_linestyle() not in ("-", "None")), None)
+    if fitline is None:
+        check(False, "找得到拟合虚线", "未在图中定位到虚线")
+    else:
+        fx = np.asarray(fitline.get_data()[0], float)
+        fy_arr = np.asarray(fitline.get_data()[1], float)
+        check(abs(hy - float(np.interp(hx, fx, fy_arr))) < 1e-9,
+              "空心标记落在拟合虚线上",
+              f"{hy:.4f} vs {float(np.interp(hx, fx, fy_arr)):.4f}")
 
 # 标记离峰顶多远（不能落在下降沿深处）
 peak_top = float(cy.max())

@@ -144,30 +144,43 @@ def check_case(name: str, tt, yy, cfg, unit: str,
     # 4) 标记是否在线上：必须对照**画出的折线**，而不是分析时存的 p.temp_c
     #    （后者是 level=0.5 的定值；导出用的平滑度由滑条决定，两者不同）。
     off = 0.0
+    off_fit = 0.0
     marker_pts = [ln for ln in ax.lines
                   if ln.get_marker() in ("o", "O") and ln.get_linestyle() == "None"]
     line_xy = None
+    fit_xy = None
     for ln in ax.lines:
         xd, yd = ln.get_data()
-        if xd is not None and len(xd) > 100:
-            line_xy = (np.asarray(xd, float), np.asarray(yd, float))
-            break
-    if line_xy is not None:
-        for ln in marker_pts:
-            mx, my = ln.get_data()
-            for xv, yv in zip(mx, my):
-                v = float(np.interp(xv, line_xy[0], line_xy[1]))
-                off = max(off, abs(float(yv) - v))
+        if len(xd) > 100:
+            if ln.get_linestyle() in ("-", "None"):
+                if line_xy is None:
+                    line_xy = (np.asarray(xd, float), np.asarray(yd, float))
+            elif fit_xy is None:
+                fit_xy = (np.asarray(xd, float), np.asarray(yd, float))
+    for ln in marker_pts:
+        hollow = ln.get_markerfacecolor() in ("none", "None")
+        ref = fit_xy if hollow else line_xy
+        if ref is None:
+            continue
+        mx, my = ln.get_data()
+        for xv, yv in zip(mx, my):
+            v = float(np.interp(xv, ref[0], ref[1]))
+            d = abs(float(yv) - v)
+            if hollow:
+                off_fit = max(off_fit, d)
+            else:
+                off = max(off, d)
     if not marker_pts:
         print("    (未找到标记点，跳过贴线检查)")
 
-    ok = (n_ov == 0 and n_out == 0 and frac > 0.40 and off < 1e-9)
+    ok = (n_ov == 0 and n_out == 0 and frac > 0.40 and off < 1e-9
+          and off_fit < 1e-9)
     if expect_peaks is not None and len(res.peaks) != expect_peaks:
         ok = False
         print(f"    期望 {expect_peaks} 个峰，实际 {len(res.peaks)} 个")
     print(f"  [{'OK ' if ok else 'FAIL'}] {name}: 峰 {len(res.peaks)} 个，"
           f"重叠 {n_ov}，越界 {n_out}，曲线占纵轴 {frac * 100:.0f}%，"
-          f"标记偏离 {off:.1e} °C")
+          f"标记偏离 {off:.1e} °C，拟合峰偏离 {off_fit:.1e} °C")
     if not ok:
         FAILS.append(name)
 

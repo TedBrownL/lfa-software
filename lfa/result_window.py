@@ -204,7 +204,7 @@ class ResultWindow(QMainWindow):
         self.btn_export.clicked.connect(self._export)
         self.sl_smooth.valueChanged.connect(self._on_smooth)
         self.btn_follow.clicked.connect(self._apply_full_view)
-        self.chk_fit.toggled.connect(self._update_fit_curve)
+        self.chk_fit.toggled.connect(self._on_fit_toggled)
 
     def _fill_side_panels(self) -> None:
         self.lbl_info.setText("\n".join(self.cfg.summary_lines()))
@@ -316,6 +316,15 @@ class ResultWindow(QMainWindow):
         self._draw_annotations()
         self._apply_full_view()
 
+    def _on_fit_toggled(self) -> None:
+        """勾选框切换：拟合线变了，拟合峰标记必须跟着出现/消失。
+
+        这里只重画标注、不动视窗——用户可能已经缩放/平移过，勾一个
+        显示开关不该把他的视角重置回去。
+        """
+        self._update_fit_curve()
+        self._draw_annotations()
+
     def _update_fit_curve(self) -> None:
         """把拟合出的模型曲线画到同一张图上。
 
@@ -357,12 +366,13 @@ class ResultWindow(QMainWindow):
         if ys is None or not len(ys):
             return
         lo, hi = float(np.min(ys)), float(np.max(ys))
-        # 拟合峰的空心标记可能落在曲线之上（模型峰更高时），必须一起框进纵轴，
+        # 拟合峰标记画在拟合虚线上，可能高于实测曲线，必须一起框进纵轴，
         # 否则标记被裁到画面外，看起来像"没画"。
         fpeak = self._fit_peak_x()
         if fpeak is not None:
-            fpeak_y = self._curve_y_at(fpeak)
-            lo, hi = min(lo, fpeak_y), max(hi, fpeak_y)
+            fpeak_y = self._fit_y_at(fpeak)
+            if fpeak_y is not None:
+                lo, hi = min(lo, fpeak_y), max(hi, fpeak_y)
         n_rows = min(len(self.res.intervals), ex.MAX_BANDS) if self.res.ok else 0
         ylo, yhi, _ = ex.band_layout(lo, hi, n_rows)
         vb.setYRange(ylo, yhi, padding=0)
@@ -387,11 +397,10 @@ class ResultWindow(QMainWindow):
         # 显示数组 ``self._curve.yData``：后者经过 ``envelope`` 抽稀，点数与
         # ``self.t`` 不等，拿它和 ``self.t`` 配对趋势上是错的（早期就是这么写的，
         # 于是永远走 else 分支、退回固定的 ``p.temp_c``，滑条一动点就浮出线外）。
-        y_curve = self._smooth_disp
         unit_sym = "K" if self.unit == "K" else "°C"
         for i, p in enumerate(self.res.peaks, 1):
             x = p.t
-            y = self._curve_y_at(x, y_curve)
+            y = self._curve_y_at(x)
             dot = pg.ScatterPlotItem(
                 [x], [y], size=9, brush=pg.mkBrush("#1f6feb"),
                 pen=pg.mkPen("#ffffff", width=1.2))
@@ -412,8 +421,10 @@ class ResultWindow(QMainWindow):
         # 但区间线（AM₁ / M₁B′）仍按实测峰划分——截取窗口的定义基于实测峰，
         # 若跟着模型峰走，同一段数据会因为一次拟合的成败而截出不同窗口。
         fpeak = self._fit_peak_x()
-        if fpeak is not None:
-            fy = self._curve_y_at(fpeak, y_curve)
+        fy = self._fit_y_at(fpeak) if fpeak is not None else None
+        # 拟合线没画出来（勾选框关掉 / 拟合失败）时不标峰：标一个"没有对应
+        # 模型线"的拟合峰只会误导。
+        if fpeak is not None and fy is not None:
             ring = pg.ScatterPlotItem(
                 [fpeak], [fy], size=11, brush=pg.mkBrush(None),
                 pen=pg.mkPen("#1f6feb", width=1.6))
@@ -430,7 +441,7 @@ class ResultWindow(QMainWindow):
 
         self._draw_bands()
 
-    def _curve_y_at(self, x: float, fallback=None) -> float:
+    def _curve_y_at(self, x: float) -> float:
         """**画出来的那条折线**在横坐标 ``x`` 处的值。
 
         必须从折线（``_curve.xData/yData``）插值，而不是从等间隔的平滑曲线：
@@ -443,9 +454,21 @@ class ResultWindow(QMainWindow):
         if xs is not None and ys is not None and len(xs) > 1:
             return float(np.interp(x, np.asarray(xs, dtype=float),
                                    np.asarray(ys, dtype=float)))
-        if fallback is not None:
-            return float(np.interp(x, self.t, fallback))
         return float(np.interp(x, self.t, self._smooth_disp))
+
+    def _fit_y_at(self, x: float) -> float | None:
+        """**画出来的那条拟合虚线**在横坐标 ``x`` 处的值。
+
+        拟合峰标记必须落在这条虚线上，而不是落在实测温升曲线上——它是
+        "模型认为峰在哪里、有多高"，取别处的值就变成了一个既不属于模型、
+        也不属于实测的混合点。拟合线未显示（勾选框关掉 / 拟合失败）时返回 None。
+        """
+        xs = self._fit_curve.xData
+        ys = self._fit_curve.yData
+        if xs is None or ys is None or len(xs) < 2:
+            return None
+        return float(np.interp(x, np.asarray(xs, dtype=float),
+                               np.asarray(ys, dtype=float)))
 
     def _fit_peak_x(self) -> float | None:
         """拟合曲线的峰时刻；没有可用拟合时为 None。
@@ -473,8 +496,9 @@ class ResultWindow(QMainWindow):
         # 按曲线算、纵轴按含标记的范围算，两者会错位。
         fpeak = self._fit_peak_x()
         if fpeak is not None:
-            fy_b = self._curve_y_at(fpeak)
-            lo, hi = min(lo, fy_b), max(hi, fy_b)
+            fy_b = self._fit_y_at(fpeak)
+            if fy_b is not None:
+                lo, hi = min(lo, fy_b), max(hi, fy_b)
         span = max(hi - lo, 1e-9)
         rows = ex.band_layout(lo, hi, len(self.res.intervals))[2]
         y_line = rows[0]                      # 所有横线同高

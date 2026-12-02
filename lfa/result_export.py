@@ -96,15 +96,18 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     ax.plot(xs, ys, color="#c0392b", linewidth=1.6, label="温升曲线")
 
     # 模型预测曲线（虚线）：形状对不上时，这张图自己就把问题说清楚了。
+    # 保留 tt_fit/yy_fit 给下面的"拟合峰"标记用：那个标记必须落在**这条虚线**
+    # 上，而不是落在实测曲线上。
+    tt_fit = yy_fit = None
     if thermal is not None and thermal.fit.ok:
         from . import theory as _th
-        tt = np.linspace(max(float(t[0]), 1e-4), float(t[-1]), 1500)
-        yy = (_th.theta(tt, thermal.fit.A, thermal.fit.t0, thermal.fit.amp,
-                        thermal.fit.t_rise)
-              + thermal.baseline_c)
+        tt_fit = np.linspace(max(float(t[0]), 1e-4), float(t[-1]), 1500)
+        yy_fit = (_th.theta(tt_fit, thermal.fit.A, thermal.fit.t0,
+                            thermal.fit.amp, thermal.fit.t_rise)
+                  + thermal.baseline_c)
         if unit == "K":
-            yy = yy + 273.15
-        ax.plot(tt, yy, color="#1f6feb", linewidth=1.4,
+            yy_fit = yy_fit + 273.15
+        ax.plot(tt_fit, yy_fit, color="#1f6feb", linewidth=1.4,
                 linestyle=(0, (6, 4)), label="二维线源模型拟合")
 
     n_rows = 0
@@ -116,14 +119,7 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     # amp 是温升幅度（Δθ = amp·shape，峰值约 amp/3~1，视 A 而定），
     # 不是绝对温度。早期把 amp+baseline 当 hi，实测把纵轴从 1.9 °C 撑到
     # 59.9 °C，曲线只占 2% 高度，看起来就是一条直线。
-    if thermal is not None and thermal.fit.ok:
-        from . import theory as _th_fit
-        tt_fit = np.linspace(max(float(t[0]), 1e-4), float(t[-1]), 1500)
-        yy_fit = (_th_fit.theta(tt_fit, thermal.fit.A, thermal.fit.t0,
-                                thermal.fit.amp, thermal.fit.t_rise)
-                  + thermal.baseline_c)
-        if unit == "K":
-            yy_fit = yy_fit + 273.15
+    if yy_fit is not None:
         hi = max(hi, float(np.max(yy_fit)))
         lo = min(lo, float(np.min(yy_fit)))
     ylo, yhi, rows = ex.band_layout(lo, hi, n_rows)
@@ -170,10 +166,14 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
         # 拟合曲线的峰：空心标记，只作对照，不参与区间与截取。
         # M 是实测曲线的峰，模型峰与之常不重合（实测最多差 3.7 s），两者
         # 并列画出来，读者能直接判断模型是否复现了这条曲线。
-        if thermal is not None and thermal.fit.ok:
+        #
+        # 纵坐标取**拟合虚线自身**在该时刻的值，而不是实测曲线上的值：
+        # 这个点表达的是"模型认为峰在哪里、有多高"，取别处的值就成了一个
+        # 既不属于模型、也不属于实测的混合点。
+        if tt_fit is not None:
             fm = float(thermal.fit.t_peak_model)
-            if float(t[0]) <= fm <= float(t[-1]):
-                fy = float(np.interp(fm, xs, ys))
+            if float(tt_fit[0]) <= fm <= float(tt_fit[-1]):
+                fy = float(np.interp(fm, tt_fit, yy_fit))
                 ax.plot([fm], [fy], linestyle="none", marker="o", markersize=10,
                         markerfacecolor="none", markeredgecolor="#1f6feb",
                         markeredgewidth=1.6, zorder=6,

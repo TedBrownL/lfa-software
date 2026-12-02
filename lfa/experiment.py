@@ -35,7 +35,9 @@ PRESETS: dict[str, tuple[float, float]] = {
 
 DEFAULT_SPECIFIC_HEAT = 500.0
 DEFAULT_DENSITY = 7900.0
-DEFAULT_THICKNESS_MM = 1.0
+#: 样品厚度默认值 mm。二维线源模型里 P 是"单位厚度"功率，k ∝ 1/厚度，
+#: 所以这个值直接进入 k 的绝对值。取 0.5 mm：当前实验用的样品就是这个厚度。
+DEFAULT_THICKNESS_MM = 0.5
 
 #: 判定「没有明显温升特征」的阈值（°C）。CT4ML 分辨率 0.1 °C，
 #: 真实 LFA 温升通常远大于此，因此 0.5 K 足以区分"没测到东西"与"测到了"。
