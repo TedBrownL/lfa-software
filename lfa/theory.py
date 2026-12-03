@@ -31,13 +31,23 @@
 
 导热系数
 --------
-由峰值温升 Δθ_peak 反解 k：
+**k 由 α 换算，不由温升幅度反解**：
 
-    k = P·G / (4π·Δθ_peak),   G = E₁(A/t_peak) − E₁(A/(t_peak−t₀))
+    k = α · ρ · c_p
 
-``P`` 是**单位厚度**吸收的功率（W/m）：P = 激光功率 × 吸收率 / 样品厚度。
-吸收率与厚度都是易错的量，所以本模块把它们显式暴露，并把它们的相对误差
-直接传递到 k 的相对误差上（两者是线性关系，见 :func:`k_uncertainty`）。
+ρ、c_p 是物性表值（实验配置里的"样品密度""样品比热容"），不是测量量。
+
+为什么不用幅度反解（历史说明，避免以后又改回去）
+------------------------------------------------
+本模块曾经用 ``k = P·G/(4π·Δθ_peak)`` 由峰值温升反解 k。这条路有两个
+不可信的输入：``P`` 里含激光实际功率与表面吸收率（连续激光的标称功率
+未必等于落到样品上的功率，吸收率更是没标定过），而 Δθ_peak 本身也被
+噪声、光斑尺寸、散热污染。两个不可信的量相乘再相除，结果只是"看起来有
+三位有效数字"。
+
+改成 ``k = α·ρ·c_p`` 之后，k 的误差预算里**只剩 α 一项**：P、吸收率、
+厚度、Δθ_peak 全部退出。代价是 k 完全绑定 α——**α 不可用时 k 也不可用**
+（不再有"α 发散但 k 还能算"这种中间态，见 :class:`ThermalResult`）。
 
 为什么必须做吻合度诊断
 ----------------------
@@ -248,14 +258,18 @@ def peak_gain(A: float, t_peak: float, t0: float,
     return float(shape(np.array([t_peak]), A, t0, t_rise)[0])
 
 
-def k_from_peak(P: float, dtheta_peak: float, A: float,
-                t_peak: float, t0: float,
-                t_rise: float = 0.0) -> tuple[float, float]:
-    """由峰值温升反解 (k, G)。``P`` 为单位厚度吸收功率 W/m。"""
-    G = peak_gain(A, t_peak, t0, t_rise)
-    if G <= 0 or dtheta_peak <= 0:
-        return float("nan"), G
-    return P * G / (4.0 * np.pi * dtheta_peak), G
+def k_from_alpha(alpha: float, density: float,
+                 specific_heat: float) -> float:
+    """由热扩散系数换算导热系数：k = α·ρ·c_p。
+
+    三个量都是 SI：α [m²/s]、ρ [kg/m³]、c_p [J/(kg·K)] → k [W/(m·K)]。
+
+    没有"用温升幅度反解 k"的备用路径。α 为 0（不可用）时这里返回 0，
+    而不是去猜一个数——k 与 α 绑定，这是设计要求。
+    """
+    if alpha <= 0 or density <= 0 or specific_heat <= 0:
+        return 0.0
+    return alpha * density * specific_heat
 
 
 # --------------------------------------------------------------------------
@@ -276,21 +290,23 @@ def alpha_uncertainty(r: float, t_peak: float, alpha: float,
     return float(alpha * np.sqrt(rel))
 
 
-def k_uncertainty(k: float, P: float, dtheta: float,
-                  dP: float = 0.0, dtheta_err: float = 0.0,
-                  alpha: float = 0.0, dalpha: float = 0.0) -> float:
-    """k 的相对误差。k ∝ P/Δθ_peak，且 Δθ_peak ∝ 1/α（α 大则峰低），故 k ∝ P·α。
+def k_uncertainty(k: float, alpha: float, dalpha: float,
+                  density: float = 0.0, ddensity: float = 0.0,
+                  specific_heat: float = 0.0,
+                  dcp: float = 0.0) -> float:
+    """k 的相对误差。``k = α·ρ·c_p``，故 δk/k = √[(δα/α)² + (δρ/ρ)² + (δc/c)²]。
 
-    所以 α 的相对误差会**放大** k 的误差，而 P 里包含了吸收率与厚度两个
-    易错量，它们的相对误差直接就是 k 的相对误差。
+    默认只算 α 的分量：ρ 与 c_p 取物性表值，其误差（通常 1~2%）相对 α 的
+    误差（实测 10~20%）可以忽略。若调用方确实有 ρ/c_p 的不确定度，传进来
+    即可，公式按平方和合成。
     """
-    rel2 = 0.0
-    if P > 0 and dP:
-        rel2 += (dP / P) ** 2
-    if dtheta > 0 and dtheta_err:
-        rel2 += (dtheta_err / dtheta) ** 2
-    if alpha > 0 and dalpha:
-        rel2 += (dalpha / alpha) ** 2
+    if k <= 0 or alpha <= 0:
+        return 0.0
+    rel2 = (dalpha / alpha) ** 2
+    if density > 0 and ddensity:
+        rel2 += (ddensity / density) ** 2
+    if specific_heat > 0 and dcp:
+        rel2 += (dcp / specific_heat) ** 2
     return float(abs(k) * np.sqrt(rel2))
 
 
@@ -316,7 +332,8 @@ class CurveFit:
     n_points: int = 0
     #: 拟合时固定使用的遮挡过渡时间（s），只作记录，不参与优化
     t_rise: float = 0.0
-    #: 拟合得到的 k（需要 P；P 未知时为 nan）
+    #: 拟合得到的 k。由拟合出的 α 换算（k = α·ρ·c_p），
+    #: 不再由幅度 amp 反推——amp 只用来画拟合曲线。
     k: float = 0.0
 
     @property
@@ -336,8 +353,13 @@ class ThermalResult:
     radius_m: float = 0.0
     thickness_m: float = 0.0
     t0_s: float = 0.0
+    #: 激光功率与吸收率。**不再参与 k 的计算**（k = α·ρ·c_p），
+    #: 仅作记录，便于回溯当时的实验条件。
     laser_power_w: float = 0.0
     absorptivity: float = 1.0
+    #: 物性表值，k = α·ρ·c_p 的两个乘数
+    density_kg_m3: float = 0.0
+    specific_heat_j_kgk: float = 0.0
     dtheta_peak: float = 0.0
     t_peak_s: float = 0.0
     t_rise_s: float = 0.0           # 遮挡过渡时间（0 = 阶跃）
@@ -347,8 +369,11 @@ class ThermalResult:
     # 结果
     alpha_m2_s: float = 0.0          # 热扩散系数
     alpha_mm2_s: float = 0.0
-    k_w_mk: float = 0.0              # 导热系数
-    P_w_m: float = 0.0               # 单位厚度吸收功率
+    k_w_mk: float = 0.0              # 导热系数 = α·ρ·c_p
+    #: 单位厚度名义吸收功率 W/m。**只作诊断记录，不参与 k**：
+    #: 它由"标称激光功率"与"未标定的吸收率"算出，不可信。
+    P_w_m: float = 0.0
+    #: 峰时刻的无量纲形状因子。同样只作诊断（模型自洽性检查用）。
     G: float = 0.0
     alpha_err: float = 0.0
     #: 峰顶平台本身带来的 α 不确定度（m²/s）。峰顶是平的，locate_peak
@@ -359,15 +384,16 @@ class ThermalResult:
     t_plateau: tuple[float, float] = (0.0, 0.0)
     k_err: float = 0.0
     #: α 是否可用。峰时刻贴到脉宽末尾（t_peak < 1.5·t0）或反解超过物理上限时
-    #: 为 False——此时 α 发散、没有物理意义，但 **k 仍然能算**：k 只依赖峰值
-    #: 温升与峰形状因子 G，不依赖 α 的数值（G 里用到的 A=r²/4α 恰好在
-    #: α 发散的方向上被 G 抵消）。两者可靠性必须分开记录，否则会因为
-    #: α 不可靠而白丢一个能用的 k。
+    #: 为 False——此时 α 发散、没有物理意义。
+    #:
+    #: **k 与 α 绑定**：k = α·ρ·c_p，α 不可用时 k 一并置 0，不再"从幅度里
+    #: 抢救一个 k"。幅度的两个输入（功率 P、峰值温升 Δθ）本身都不可信，
+    #: 用它们算出的 k 不构成独立信息。
     #:
     #: **只有 ``ok=True`` 时这个字段才有意义**：整体拒绝（信噪比不足等）
     #: 时它保持默认 True，但不代表"α 可用"，而是"没走到那一步"。
     alpha_ok: bool = True
-    #: α 不可用时，用它算 k 所采用的 A 的来源说明（诊断文字）
+    #: α 不可用的原因说明（诊断文字，会直接显示给用户）
     alpha_note: str = ""
     fit: CurveFit = field(default_factory=CurveFit)
     notes: list[str] = field(default_factory=list)
@@ -609,27 +635,36 @@ def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
 
 def analyze_thermal(t: np.ndarray, y: np.ndarray,
                     radius_m: float, thickness_m: float,
-                    t0: float, laser_power_w: float,
+                    t0: float, density_kg_m3: float,
+                    specific_heat_j_kgk: float,
+                    laser_power_w: float = 0.0,
                     absorptivity: float = 1.0,
                     t_rise: float = 0.0,
                     rtol_r: float = 0.05,
                     rtol_abs: float = 0.10,
                     rtol_thick: float = 0.02) -> ThermalResult:
-    """由一次实验的 (t, T) 算出 α 与 k。
+    """由一次实验的 (t, T) 算出 α，再由 k = α·ρ·c_p 换算 k。
 
     参数
     ----
     t, y            相对时间零点的秒数与摄氏温度（原始数据，不做平滑）
-    radius_m        测温点到光斑中心的距离
-    thickness_m     样品厚度（P 按单位厚度折算，见模块文档）
+    radius_m        测温点到光斑中心的距离（背面偏心取温，距光轴 r）
+    thickness_m     样品厚度。**只作记录**：k = α·ρ·c_p 与厚度无关
     t0              激光脉宽 s
-    laser_power_w   激光功率 W。**注意**：本实验里激光是连续光被机械遮挡切断，
-                    实际落到样品上的功率与"标称 10 W"未必相等，吸收率也不确定。
-                    因此 k 的绝对值只在这个前提下有意义。
-    absorptivity    样品表面对 1064 nm 的吸收率（0~1）
-    t_rise          挡片移开时的通光过渡时间 s（0 = 理想阶跃）。它会压低
-                    峰温升（因而压低 k），但几乎不改峰时刻（因而几乎不改 α）。
+    density_kg_m3   样品密度 kg/m³（物性表值）
+    specific_heat_j_kgk
+                    样品比热容 J/(kg·K)（物性表值）
+    laser_power_w   标称激光功率 W，**只作记录**。连续激光被机械遮挡切断，
+                    实际落到样品上的功率与其未必相等
+    absorptivity    表面吸收率（0~1），**只作记录**
+    t_rise          挡片移开时的通光过渡时间 s（0 = 理想阶跃）。它会推后
+                    峰时刻，因而让 α 略偏低；k 随之同比例偏低。
     rtol_*          相对误差估计，用于给出不确定度
+
+    为什么 ρ、c_p 是必填而功率是选填
+    --------------------------------
+    ρ、c_p 直接决定 k，缺了就算不出 k；功率与吸收率不参与计算，只写进
+    记录。这个签名本身就在说明"哪个量可信、哪个量只是记录"。
     """
     res = ThermalResult()
     res.radius_m = radius_m
@@ -637,6 +672,8 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
     res.t0_s = t0
     res.laser_power_w = laser_power_w
     res.absorptivity = absorptivity
+    res.density_kg_m3 = density_kg_m3
+    res.specific_heat_j_kgk = specific_heat_j_kgk
     res.t_rise_s = t_rise
 
     t = np.asarray(t, dtype=np.float64)
@@ -647,6 +684,10 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
     if radius_m <= 0 or thickness_m <= 0 or t0 <= 0:
         res.reason = ("测温半径、样品厚度、激光脉宽都必须大于 0"
                       "（厚度在实验配置里填）")
+        return res
+    if density_kg_m3 <= 0 or specific_heat_j_kgk <= 0:
+        res.reason = ("样品密度与比热容都必须大于 0：k = α·ρ·c_p 需要它们，"
+                      "在实验配置里选材料或手动填写")
         return res
 
     res.baseline_c = _baseline(t, y)
@@ -714,13 +755,12 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
     # 这时公式会给出一个"算术上正确、物理上无意义"的数（实测见过 929 mm²/s，
     # 比金刚石还高），必须拒绝 α，而不是让界面显示一个漂亮但假的结论。
     #
-    # 但 **k 不能跟着一起丢**：k = P·G/(4π·Δθ)，G = E₁(A/t_p) − E₁(A/(t_p−t₀))，
-    # A = r²/(4α)。α 发散 ⇔ A→0，此时 G 也趋 0 但两者同阶，k 仍是有限值——
-    # 物理含义是"扩散太快，峰的形状不再含扩散信息，只剩幅度信息可用"。
-    # 所以 α 不可用时仍按同一组 (t_p, Δθ, P) 给出 k，只是不附带 α。
+    # **k 必须跟着一起丢**：k = α·ρ·c_p，α 没有数值，k 就没有依据。
+    # 曾经这里有一条"从幅度里抢救 k"的分支（k = P·G/(4π·Δθ)），已删除：
+    # 那需要 P 与 Δθ 两个本身不可信的量，算出来的 k 不构成独立信息。
     #
-    # 退化占位取 A = r²/(4·t_p)：病态区 t_p 与 t₀ 同量级，这是"峰时刻即扩散
-    # 时间"的自然估计；若直接令 A=0，shape() 恒为 0、G=0，k 会变成 nan。
+    # 退化占位 A = r²/(4·t_p) 仍然保留，但它现在只用于计算诊断量 G，
+    # 不再用于产出 k。
     ratio = res.t_peak_s / t0
     alpha_problem = ""
     if ratio < TPEAK_OVER_T0_MIN:
@@ -729,13 +769,13 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
             f"{ratio:.2f} 倍（需要 > {TPEAK_OVER_T0_MIN:g} 倍）。此时曲线"
             f"几乎没有扩散信息，α 的反解会发散（算出来 "
             f"{res.alpha_mm2_s:.1f} mm²/s，无物理意义），已弃用。"
-            f"k 仍按峰值温升给出，只能当量级参考。"
-            f"要恢复 α，请加大测温半径 r 或降低升温速度。")
+            f"k = α·ρ·c_p 与 α 绑定，因此本次也不给出 k。"
+            f"要恢复，请加大测温半径 r 或缩短脉宽。")
     elif res.alpha_m2_s > ALPHA_MAX:
         alpha_problem = (
             f"反解出的 α={res.alpha_mm2_s:.0f} mm²/s 超过已知最高值"
-            f"（金刚石约 1200 mm²/s），α 已弃用。k 仍按峰值温升给出，"
-            f"但请核对测温半径 r={radius_m * 1000:g} mm、脉宽 {t0:g} s、"
+            f"（金刚石约 1200 mm²/s），α 已弃用，k 随之不给出。"
+            f"请核对测温半径 r={radius_m * 1000:g} mm、脉宽 {t0:g} s、"
             f"峰时刻 {res.t_peak_s:.3f} s。")
 
     if alpha_problem:
@@ -747,13 +787,16 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
         res.alpha_plateau_err = 0.0
         A = radius_m ** 2 / (4.0 * res.t_peak_s)
 
-    # ---- k：P 按单位厚度折算 ----
-    # k 只依赖峰值温升与形状因子 G，与 α 是否可用无关（见上面的注释），
-    # 所以这一段放在 alpha_problem 分支之外，α 弃用时 k 照常给出。
+    # ---- k = α·ρ·c_p ----
+    # 两个诊断量先算出来（它们不参与 k，只用于自洽性检查与记录）：
+    #   * P_w_m：标称功率按厚度折算，受"实际功率"与"未标定吸收率"影响；
+    #   * G：峰时刻的形状因子，反映模型的峰形是否合理。
     res.P_w_m = laser_power_w * absorptivity / thickness_m
     res.G = peak_gain(A, res.t_peak_s, t0, t_rise)
-    res.k_w_mk, _ = k_from_peak(res.P_w_m, res.dtheta_peak, A,
-                                res.t_peak_s, t0, t_rise)
+    # α 不可用时 alpha_m2_s 已被置 0，k_from_alpha 会返回 0——绑定关系
+    # 由这一句自然保证，不需要额外的 if。
+    res.k_w_mk = k_from_alpha(res.alpha_m2_s, density_kg_m3,
+                              specific_heat_j_kgk)
 
     # ---- 不确定度 ----
     if res.alpha_ok:
@@ -763,17 +806,17 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
         # 平台分量与传播分量按平方和合成：前者来自"峰顶是平的"，后者来自
         # "r、t 读得准不准"，是两件互不相干的事，不能简单相加。
         res.alpha_err = float(np.hypot(res.alpha_err, res.alpha_plateau_err))
-    dP = res.P_w_m * float(np.hypot(rtol_abs, rtol_thick))
-    res.k_err = k_uncertainty(
-        res.k_w_mk, res.P_w_m, res.dtheta_peak, dP=dP,
-        dtheta_err=0.05, alpha=res.alpha_m2_s, dalpha=res.alpha_err)
+    # k 的不确定度现在只有 α 一个来源。ρ、c_p 是物性表值（误差 1~2%，
+    # 相对 α 的 10~20% 可忽略），不传进来。
+    res.k_err = k_uncertainty(res.k_w_mk, res.alpha_m2_s, res.alpha_err)
 
     # ---- 整条曲线的拟合：判断模型是否真的成立 ----
     res.fit = fit_curve(t, y, radius_m, t0, res.baseline_c, t_rise)
     if res.fit.ok:
-        res.fit.k = res.fit.amp * 0.0        # 幅度对应的 k 由 P 决定，见下
-        if res.P_w_m > 0:
-            res.fit.k = res.P_w_m / (4.0 * np.pi * res.fit.amp)
+        # 拟合出的 α 同样按 k = α·ρ·c_p 换算。amp 只用于画拟合曲线，
+        # 不再参与 k——它同样是"幅度"信息。
+        res.fit.k = k_from_alpha(res.fit.alpha, density_kg_m3,
+                                 specific_heat_j_kgk)
 
     res.ok = True
     res.notes = _diagnose(res)
@@ -830,10 +873,18 @@ def _diagnose(res: ThermalResult) -> list[str]:
             f"（已并入上面给出的 ±{res.alpha_err * 1e6:.2f} mm²/s）。"
             "这个误差不能靠多采数据消除：峰顶太平说明测温半径偏小，"
             "加大 r 能让峰更尖。")
-    notes.append(
-        f"k 的绝对值依赖 P={res.P_w_m:,.0f} W/m，其中吸收率 "
-        f"{res.absorptivity:g}、厚度 {res.thickness_m * 1e3:.2f} mm 是估计值；"
-        "这两项错多少，k 就错多少。相对比较（同一样品不同温度）比绝对值可靠。")
+    if res.k_w_mk > 0:
+        notes.append(
+            f"k = α·ρ·c_p = {res.alpha_m2_s * 1e6:.2f} mm²/s × "
+            f"{res.density_kg_m3:g} kg/m³ × {res.specific_heat_j_kgk:g} J/(kg·K)。"
+            f"k 的误差只来自 α（±{res.alpha_err * 1e6:.2f} mm²/s），"
+            "激光功率、吸收率、样品厚度都不参与计算。"
+            f"若 ρ 或 c_p 与实际样件有出入，k 会同比例偏；"
+            "此时应优先核对材料牌号对应的物性值。")
+    else:
+        notes.append(
+            "本次不给出 k：k = α·ρ·c_p 与 α 绑定，α 不可用时 k 没有依据。"
+            "（不再用峰值温升反解 k——那里的功率与吸收率都不可信。）")
     if res.t_rise_s > 0:
         # 把"过渡折算成多少等效降幅"直接说出来：这是本次 k 里已经扣掉的
         # 一部分系统误差，用户需要知道扣了多少、凭什么扣的。
@@ -845,6 +896,6 @@ def _diagnose(res: ThermalResult) -> list[str]:
         notes.append(
             f"已按遮挡过渡 {res.t_rise_s * 1e3:.0f} ms 修正模型{rel}。"
             f"过渡占脉宽 {res.t0_s:g} s 的 "
-            f"{res.t_rise_s / res.t0_s * 100:.0f}%——这个比例是估计值，"
-            "它只影响 k，几乎不影响 α。")
+            f"{res.t_rise_s / res.t0_s * 100:.0f}%。它主要通过推后峰时刻"
+            "让 α 略偏低（k 随 α 同比例偏低）；这一比例本身是估计值。")
     return notes

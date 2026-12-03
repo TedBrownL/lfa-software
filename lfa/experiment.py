@@ -37,8 +37,8 @@ PRESETS: dict[str, tuple[float, float]] = {
 
 DEFAULT_SPECIFIC_HEAT = 500.0
 DEFAULT_DENSITY = 7900.0
-#: 样品厚度默认值 mm。二维线源模型里 P 是"单位厚度"功率，k ∝ 1/厚度，
-#: 所以这个值直接进入 k 的绝对值。取 0.5 mm：当前实验用的样品就是这个厚度。
+#: 样品厚度默认值 mm。**只作记录**：k = α·ρ·c_p 与厚度无关。
+#: 取 0.5 mm：当前实验用的样品就是这个厚度。
 DEFAULT_THICKNESS_MM = 0.5
 
 #: 判定「没有明显温升特征」的阈值（°C）。参照点是**零点前的基线**，
@@ -120,14 +120,13 @@ class ExperimentConfig:
     specific_heat: float = DEFAULT_SPECIFIC_HEAT   # 比热容 J/(kg·K)
     density: float = DEFAULT_DENSITY               # 密度 kg/m³
     radius_mm: float = 10.0                  # 测温半径 mm
-    #: 样品厚度 mm。二维线源模型里的 P 是"单位厚度"的功率，所以厚度直接
-    #: 进入 k 的绝对值（k ∝ P ∝ 1/厚度）；填错多少，k 就错多少。
+    #: 样品厚度 mm。**只作记录**：k = α·ρ·c_p 与厚度无关。
     thickness_mm: float = DEFAULT_THICKNESS_MM
-    #: 样品表面对 1064 nm 的吸收率（0~1）。抛光金属远小于 1，是 k 的
-    #: 又一大不确定来源。
+    #: 样品表面对 1064 nm 的吸收率（0~1）。**只作记录**：不参与计算。
     absorptivity: float = 1.0
     #: 挡片移开时的通光过渡时间 ms（0 = 理想阶跃）。挡片不可能瞬间移开，
-    #: 中间会经过"挡住半个光斑"的时刻。它压低峰温升→压低 k，几乎不改 α。
+    #: 中间会经过"挡住半个光斑"的时刻。它推后峰时刻→让 α 略偏低，
+    #: k 随 α 同比例偏低。
     shutter_rise_ms: float = 0.0
 
     # 以下由程序填写
@@ -895,9 +894,11 @@ def _thermal_markdown(th, unit: str = "C") -> list[str]:
         "```",
         "Δθ(r,t) = P/(4πk) · [ E₁(r²/(4αt)) − E₁(r²/(4α(t−t₀)))·Θ(t−t₀) ]",
         "α = r²/(4A),  A = t_peak·(1−u)·(−ln(1−u))/u,  u = t₀/t_peak",
-        "k = P·G/(4π·Δθ_peak),  G = E₁(A/t_peak) − E₁(A/(t_peak−t₀))",
-        "P = 激光功率 × 吸收率 / 样品厚度   （单位 W/m，即单位厚度功率）",
+        "k = α · ρ · c_p",
         "```",
+        "",
+        "α 由峰时刻反解（只依赖 r、t_peak、t₀），k 由 α 与物性表值换算；",
+        "激光功率、吸收率、样品厚度只作记录，不参与计算。",
         "",
         "| 量 | 数值 |",
         "| --- | --- |",
@@ -905,8 +906,10 @@ def _thermal_markdown(th, unit: str = "C") -> list[str]:
          f"{th.alpha_mm2_s:.3f} ± {th.alpha_err * 1e6:.3f} mm²/s |"
          if th.alpha_ok else
          "| 热扩散系数 α | 不可用（峰时刻贴近脉宽，反解发散） |"),
-        f"| 导热系数 k | {th.k_w_mk:.2f} ± {th.k_err:.2f} W/(m·K)"
-        + ("" if th.alpha_ok else "（仅幅度信息，当量级参考）") + " |",
+        ("| 导热系数 k | "
+         f"{th.k_w_mk:.2f} ± {th.k_err:.2f} W/(m·K) |"
+         if th.alpha_ok else
+         "| 导热系数 k | 不可用（k = α·ρ·c_p，α 不可用） |"),
         f"| 峰值温升 Δθ_peak | {th.dtheta_peak:.3f} °C |",
         f"| 峰时刻 t_peak | {th.t_peak_s:.4f} s |",
         f"| 遮挡过渡 t_rise | {th.t_rise_s * 1e3:.0f} ms |",
@@ -918,8 +921,10 @@ def _thermal_markdown(th, unit: str = "C") -> list[str]:
             f"{th.alpha_plateau_err * 1e6:.3f} mm²/s） |")
     out += [
         f"| 冷态基线 | {th.baseline_c + t_off:.3f} {usym} |",
-        f"| 单位厚度功率 P | {th.P_w_m:,.1f} W/m |",
-        f"| 形状因子 G | {th.G:.4f} |",
+        f"| 单位厚度名义功率 P（仅记录） | {th.P_w_m:,.1f} W/m |",
+        f"| 样品密度 ρ | {th.density_kg_m3:g} kg/m³ |",
+        f"| 样品比热容 c_p | {th.specific_heat_j_kgk:g} J/(kg·K) |",
+        f"| 形状因子 G（诊断） | {th.G:.4f} |",
     ]
     if th.fit.ok:
         out += [
@@ -1002,6 +1007,8 @@ def compute_thermal(cfg: ExperimentConfig, t: np.ndarray, temp_c: np.ndarray):
             radius_m=cfg.radius_mm / 1000.0,
             thickness_m=cfg.thickness_mm / 1000.0,
             t0=cfg.pulse_width_s,
+            density_kg_m3=cfg.density,
+            specific_heat_j_kgk=cfg.specific_heat,
             laser_power_w=cfg.laser_power_w,
             absorptivity=cfg.absorptivity,
             t_rise=cfg.shutter_rise_ms / 1000.0)

@@ -10,7 +10,7 @@
         r=9.5 mm (A=5.6 s)：50 ms 只推 0.44%（可忽略）
         r=2.0 mm (A=0.25 s)：50 ms 推 8.7%（α 因此偏低 8.7%）
   * α ∝ 1/A 由峰时刻定 → t_rise 通过"峰时刻反解"影响 α；
-    k ∝ G 由峰高定 → t_rise 对它几乎无影响。
+    k = α·ρ·c_p 与 α 绑定 → t_rise 对 k 的影响与对 α 完全同比例。
 
 所以在 r=9.5 上根本测不出 t_rise 是否生效（差别在小数点后四位）。
 本脚本用 r=2 mm：那里影响足够大、方向可预期，能明确指认。
@@ -91,7 +91,9 @@ def main() -> int:
     rows = {}
     for tr in (0.0, tr_true):
         res = th.analyze_thermal(t, y, radius_m=r, thickness_m=thick,
-                                 t0=t0, laser_power_w=laser, t_rise=tr)
+                                 t0=t0, density_kg_m3=7900.0,
+                                 specific_heat_j_kgk=500.0,
+                                 laser_power_w=laser, t_rise=tr)
         if not res.ok:
             check(False, f"t_rise={tr * 1e3:g} ms 分析失败", res.reason)
             return 1

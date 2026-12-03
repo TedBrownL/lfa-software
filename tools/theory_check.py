@@ -50,23 +50,35 @@ def main() -> int:
     # P=2000 时峰温升只有 0.059 °C，低于 MIN_PEAK_RISE_C（0.10 °C）的绝对下限，
     # 会被闸门正确地拒绝——那是"信号太弱"，不是代码有问题。合成数据要检验的是
     # 算法，所以必须给足信号，与下面 P_noisy 的处理一致。
-    r, alpha, k, P, t0 = 10e-3, 4.0e-6, 16.0, 40000.0, 0.1
+    r, alpha, t0 = 10e-3, 4.0e-6, 0.1
+    # k 不再独立给定：k = α·ρ·c_p。取不锈钢量级的 ρ、c_p，
+    # 使 ρ·c_p = 4.0e6 J/(m³·K)，于是 k = 4.0e-6 × 4.0e6 = 16 W/(m·K)。
+    rho, cp = 7900.0, 4.0e6 / 7900.0
+    k = alpha * rho * cp
+    P = 40000.0
     t, y = synth(r, alpha, k, P, t0)
-    print(f"  真值：r={r*1e3:g}mm α={alpha*1e6:.2f} mm²/s k={k:g} W/(m·K) "
+    print(f"  真值：r={r*1e3:g}mm α={alpha*1e6:.2f} mm²/s "
+          f"ρ={rho:g} c_p={cp:.2f} → k={k:g} W/(m·K) "
           f"P={P:g} W/m t₀={t0:g}s")
     print(f"  合成曲线 {t.size} 点，{t[0]:.2f}…{t[-1]:.2f} s")
 
-    # 主路径：analyze_thermal 需要 thickness 与 laser_power 来还原 P
+    # 主路径：k = α·ρ·c_p，因此必须传 ρ、c_p；功率与厚度只作记录
     thick = 2e-3
-    laser = P * thick            # 令 P = laser/thick
+    laser = P * thick            # 只用于记录 P，不参与 k
     res = th.analyze_thermal(t, y, radius_m=r, thickness_m=thick,
-                             t0=t0, laser_power_w=laser)
+                             t0=t0, density_kg_m3=rho,
+                             specific_heat_j_kgk=cp,
+                             laser_power_w=laser)
     check(res.ok, "分析成功", res.reason)
     check(abs(res.alpha_m2_s - alpha) / alpha < 0.01,
           "α 复原（误差 <1%）",
           f"{res.alpha_mm2_s:.4f} vs {alpha*1e6:.4f} mm²/s")
     check(abs(res.k_w_mk - k) / k < 0.02,
           "k 复原（误差 <2%）", f"{res.k_w_mk:.4f} vs {k:.4f}")
+    # 绑定关系：k 必须严格等于 α·ρ·c_p，而不是"另一条路算出的近似值"
+    check(abs(res.k_w_mk - res.alpha_m2_s * rho * cp) < 1e-9,
+          "k 严格等于 α·ρ·c_p",
+          f"{res.k_w_mk:.6f} vs {res.alpha_m2_s * rho * cp:.6f}")
     check(res.fit.ok, "曲线拟合完成", res.fit.reason)
     check(res.fit.good, "吻合度判据通过（合成数据本应通过）",
           f"rel_rmse={res.fit.rel_rmse * 100:.2f}% "
@@ -81,7 +93,8 @@ def main() -> int:
     # 真机是 1~1.6 °C 的峰配 0.05 °C 噪声，这里按同样信噪比构造。
     P_noisy = 40000.0                       # 峰值温升 ≈ 1.2 °C
     t2, y2 = synth(r, alpha, k, P_noisy, t0, noise=0.05)
-    res2 = th.analyze_thermal(t2, y2, r, thick, t0, P_noisy * thick)
+    res2 = th.analyze_thermal(t2, y2, r, thick, t0, rho, cp,
+                              laser_power_w=P_noisy * thick)
     check(res2.ok and abs(res2.alpha_m2_s - alpha) / alpha < 0.05,
           "带噪 α 误差 <5%",
           f"{res2.alpha_mm2_s:.3f} mm²/s（峰温升 {res2.dtheta_peak:.2f} °C）")
@@ -91,7 +104,8 @@ def main() -> int:
     # 噪声，SNR≈1.2，两条闸门都该拒绝。不能沿用上面的 P（已提到 40000）。
     P_weak = 2000.0
     t3, y3 = synth(r, alpha, k, P_weak, t0, noise=0.05)
-    res3 = th.analyze_thermal(t3, y3, r, thick, t0, P_weak * thick)
+    res3 = th.analyze_thermal(t3, y3, r, thick, t0, rho, cp,
+                              laser_power_w=P_weak * thick)
     check(not res3.ok, "拒绝计算", res3.reason[:56])
     check(res3.alpha_m2_s == 0.0 and res3.k_w_mk == 0.0,
           "拒绝时不留下假的 α/k",
@@ -100,12 +114,18 @@ def main() -> int:
           f"SNR={res3.snr:.2f} < {th.MIN_PEAK_SNR:g}")
 
     print("\n  边界：峰时刻早于脉宽、厚度为零")
-    bad = th.analyze_thermal(t, y, r, 0.0, t0, laser)
+    bad = th.analyze_thermal(t, y, r, 0.0, t0, rho, cp)
     check(not bad.ok, "厚度为 0 时拒绝计算", bad.reason[:40])
-    bad2 = th.analyze_thermal(t, y, r, thick, t0, 0.0)
-    check(bad2.ok, "激光功率为 0 仍能给出 α（k 为 0）",
-          f"α={bad2.alpha_mm2_s:.3f}")
-    check(bad2.k_w_mk == 0.0, "k 为 0 而不是 nan/inf", str(bad2.k_w_mk))
+    # 功率为 0 不影响 α 与 k（k 只由 α、ρ、c_p 决定），只让 P 这个记录量为 0
+    bad2 = th.analyze_thermal(t, y, r, thick, t0, rho, cp,
+                              laser_power_w=0.0)
+    check(bad2.ok, "激光功率为 0 仍能给出 α 与 k",
+          f"α={bad2.alpha_mm2_s:.3f} k={bad2.k_w_mk:.3f}")
+    check(bad2.k_w_mk > 0, "k 不因功率为 0 而归零（k 不依赖功率）",
+          str(bad2.k_w_mk))
+    # ρ 或 c_p 缺失时必须拒绝：没有它们算不出 k
+    bad2b = th.analyze_thermal(t, y, r, thick, t0, 0.0, cp)
+    check(not bad2b.ok, "密度为 0 时拒绝计算", bad2b.reason[:40])
 
     print("\n  病态区：峰几乎贴着脉宽末尾时，α 反解必须被拒绝"
           "（但 k 仍要给出）")
@@ -114,14 +134,15 @@ def main() -> int:
     fast = np.full(40000, 25.0)
     tp = np.arange(fast.size) / 6500.0
     fast += 2.0 * np.minimum(1.0, tp / 0.105) * np.exp(-tp / 0.3)
-    bad3 = th.analyze_thermal(tp, fast, r, thick, t0, 2000.0)
+    bad3 = th.analyze_thermal(tp, fast, r, thick, t0, rho, cp,
+                              laser_power_w=2000.0)
     # 语义变更（2026-12-02）：以前整条结果判失败，现在只废掉 α、k 照常给出——
     # k 只依赖峰值温升与形状因子，不依赖 α 的数值。
     check(bad3.ok, "整体仍给出结果（不再整体拒绝）", bad3.reason[:48])
     check(not bad3.alpha_ok, "α 被标记为不可用")
     check(bad3.alpha_mm2_s == 0.0, "不留下假的 α 值", str(bad3.alpha_mm2_s))
-    check(np.isfinite(bad3.k_w_mk) and bad3.k_w_mk > 0,
-          "k 仍被算出", f"k={bad3.k_w_mk:.2f}")
+    check(bad3.k_w_mk == 0.0,
+          "k 随 α 一起不可用（绑定）", str(bad3.k_w_mk))
     check(not bad3.trusted, "trusted=False（不显示为可信）")
 
     print("\n" + "=" * 68)
@@ -147,7 +168,10 @@ def main() -> int:
 
         res = th.analyze_thermal(
             tt, yy, radius_m=float(cfg["radius_mm"]) * 1e-3,
-            thickness_m=1.0e-3, t0=float(cfg["pulse_width_s"]),
+            thickness_m=float(cfg.get("thickness_mm", 0.5)) * 1e-3,
+            t0=float(cfg["pulse_width_s"]),
+            density_kg_m3=float(cfg.get("density", 7900.0)),
+            specific_heat_j_kgk=float(cfg.get("specific_heat", 500.0)),
             laser_power_w=float(cfg["laser_power_w"]))
         print(f"\n  {name}")
         check(res.ok, "分析成功", res.reason)

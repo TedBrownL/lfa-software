@@ -1,12 +1,15 @@
-"""验证「热导系数照常算出」与「黄色提醒暂时关闭」这两个改动。
+"""验证「k 与 α 绑定」与「黄色提醒暂时关闭」这两个行为。
+
+语义变更（2026-12-03）：k 由 k = α·ρ·c_p 换算，**不再**由峰值温升反解。
+因此 α 不可用时 k 一并不可用，"α 发散但 k 仍能算出"这一旧行为已被删除。
 
 检查项：
-  1. α 发散（t_peak/t0 < 1.5）时，k 仍被算出且有限，α 标记为不可用
-  2. α 不可用时 ThermalResult.trusted 为 False（不能显示绿色）
-  3. 残差超标（fit.good=False）但 α 可用时，k 仍给出、trusted 为 False
+  1. α 发散（t_peak/t0 < 1.5）时，α 标记为不可用，且 k 随之为 0
+  2. 此时 ThermalResult.trusted 为 False（不能显示绿色）
+  3. α 可用时 k 严格等于 α·ρ·c_p
   4. 信噪比不足时仍整体拒绝（用户明确要求保持红色）
   5. UI：残差超标的结果不再着黄色；红色（无法计算）仍是红
-  6. 真实 zip 里绝大多数都能拿到 k
+  6. 真实 zip 里凡 α 可用的，k 都给出且等于 α·ρ·c_p
 """
 
 from __future__ import annotations
@@ -54,13 +57,15 @@ def cfg_of(c, **kw):
              laser_power_w=c.get("laser_power_w") or 10.0,
              absorptivity=c.get("absorptivity") or 1.0,
              material=c.get("material") or "",
+             density=c.get("density") or 7900.0,
+             specific_heat=c.get("specific_heat") or 500.0,
              pulse_count=1)
     d.update(kw)
     return ExperimentConfig(**d)
 
 
 print("=" * 78)
-print("[1][2] α 发散时 k 仍给出")
+print("[1][2] α 发散时 k 随之不可用（绑定）")
 print("=" * 78)
 # 230731 实测 t_peak/t0 = 1.48 < 1.5，α 反解发散
 t, y, c = load(os.path.join(HERE, "data", "result_20261201_230731.zip"))
@@ -69,9 +74,7 @@ print(f"  t_peak={r.t_peak_s:.3f} s, t0={r.t0_s:g} s, "
       f"比值 {r.t_peak_s / r.t0_s:.2f}")
 check(r.ok, "整体仍算成功（不再整体拒绝）", r.reason or "ok")
 check(not r.alpha_ok, "α 被标记为不可用")
-check(np.isfinite(r.k_w_mk) and r.k_w_mk != 0,
-      "k 仍被算出且有限", f"k={r.k_w_mk:.2f} W/(m·K)")
-check(np.isfinite(r.k_err) and r.k_err > 0, "k 有不确定度", f"±{r.k_err:.2f}")
+check(r.k_w_mk == 0.0, "k 随 α 一起不可用", f"k={r.k_w_mk:.2f} W/(m·K)")
 check(not r.trusted, "trusted=False（不能显示绿色）")
 check(any("α" in n and "弃用" in n for n in r.notes),
       "诊断里说明了 α 已弃用")
@@ -86,6 +89,11 @@ print(f"  α={r.alpha_mm2_s:.3f} mm²/s  k={r.k_w_mk:.2f}  "
       f"RMSE={r.fit.rel_rmse * 100:.1f}%  good={r.fit.good}")
 check(r.ok and r.alpha_ok, "α 可用")
 check(np.isfinite(r.k_w_mk) and r.k_w_mk > 0, "k 给出", f"{r.k_w_mk:.2f}")
+_rho = float(c.get("density", 7900.0))
+_cp = float(c.get("specific_heat", 500.0))
+check(abs(r.k_w_mk - r.alpha_m2_s * _rho * _cp) < 1e-9,
+      "k 严格等于 α·ρ·c_p",
+      f"{r.k_w_mk:.6f} vs {r.alpha_m2_s * _rho * _cp:.6f}")
 check(not r.fit.good, "残差确实超标（本用例的前提）")
 check(not r.trusted, "trusted=False")
 
@@ -109,15 +117,16 @@ for f in sorted(os.listdir(os.path.join(HERE, "data"))):
     t, y, c = load(os.path.join(HERE, "data", f))
     r = ex.compute_thermal(cfg_of(c), t, y)
     n_ok += int(r.ok)
-    n_k += int(r.ok and np.isfinite(r.k_w_mk) and r.k_w_mk > 0)
+    n_k += int(r.ok and r.alpha_ok and r.k_w_mk > 0)
     n_trust += int(r.trusted)
     n_alpha_off += int(r.ok and not r.alpha_ok)
     print(f"  {f:32s} ok={str(r.ok):5s} "
           f"α_ok={str(r.alpha_ok) if r.ok else ' n/a ':5s} "
           f"k={r.k_w_mk:7.2f} trusted={str(r.trusted):5s}")
-print(f"\n  能算出 k 的：{n_k} / {n_ok}（成功的 {n_ok} 次里）")
-check(n_k == n_ok, "凡是算出结果的，都给出了 k", f"{n_k}/{n_ok}")
-check(n_alpha_off >= 1, "确实存在 α 不可用但 k 可用的用例", str(n_alpha_off))
+print(f"\n  α 可用的 {n_ok - n_alpha_off} 次里，给出 k 的 {n_k} 次")
+check(n_k == n_ok - n_alpha_off, "α 可用时 k 都给出", f"{n_k}/{n_ok - n_alpha_off}")
+check(n_alpha_off >= 1, "确实存在 α 不可用的用例（且 k 为 0）",
+      str(n_alpha_off))
 
 print()
 print("=" * 78)

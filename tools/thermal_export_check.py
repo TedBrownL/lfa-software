@@ -97,7 +97,8 @@ def main() -> int:
     check(f"{th.alpha_mm2_s:.3f}" in md, "α 数值已写入")
     check(f"{th.k_w_mk:.2f}" in md, "k 数值已写入")
     check("### 诊断" in md, "诊断一节存在")
-    check("P = 激光功率 × 吸收率 / 样品厚度" in md, "说明了 P 的定义")
+    check("k = α · ρ · c_p" in md, "写明了 k 的换算式")
+    check("只作记录，不参与计算" in md, "说明了功率/吸收率/厚度只作记录")
     for n in th.notes:
         head = n[:18]
         check(head in md, f"诊断未被吞掉：{head}…")

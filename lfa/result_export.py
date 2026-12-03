@@ -269,9 +269,9 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
             a_txt = ((f"$\\alpha$ = {thermal.alpha_mm2_s:.3f} ± "
                       f"{thermal.alpha_err * 1e6:.3f} mm$^2$/s")
                      if thermal.alpha_ok else "$\\alpha$ 不可用")
-            txt = (f"{a_txt}     "
-                   f"$k$ = {thermal.k_w_mk:.2f} ± {thermal.k_err:.2f} W/(m·K)"
-                   f"{'' if thermal.alpha_ok else '（量级参考）'}"
+            k_txt = (f"$k$ = {thermal.k_w_mk:.2f} ± {thermal.k_err:.2f} W/(m·K)"
+                     if thermal.alpha_ok else "$k$ 不可用")
+            txt = (f"{a_txt}     {k_txt}"
                    f"     $\\Delta\\theta_{{peak}}$ = {thermal.dtheta_peak:.3f} °C"
                    f" @ {thermal.t_peak_s:.3f} s")
             if not thermal.trusted:

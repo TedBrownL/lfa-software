@@ -262,15 +262,19 @@ class ResultWindow(QMainWindow):
         else:
             # α 发散时不给数字（给了会被当成测量值引用），只说明"没有"。
             lines.append("热扩散系数 α = 不可用（峰时刻贴近脉宽，反解发散）")
-        lines.append(
-            f"导热系数 k = {r.k_w_mk:.2f} ± {r.k_err:.2f} W/(m·K)"
-            + ("" if r.alpha_ok else "（仅幅度信息，当量级参考）"))
+        if r.alpha_ok:
+            lines.append(
+                f"导热系数 k = {r.k_w_mk:.2f} ± {r.k_err:.2f} W/(m·K)"
+                f"（= α·ρ·c_p）")
+        else:
+            # k 与 α 绑定：α 没有数值，k 就不该出现数字。
+            lines.append("导热系数 k = 不可用（k = α·ρ·c_p，α 不可用）")
         lines.append(
             f"峰值温升 Δθ = {r.dtheta_peak:.3f} °C @ {r.t_peak_s:.3f} s")
         if r.t_rise_s > 0:
             lines.append(f"遮挡过渡 = {r.t_rise_s * 1e3:.0f} ms"
                          f"（占脉宽 {r.t_rise_s / r.t0_s * 100:.0f}%，"
-                         f"已计入 α/k）")
+                         f"已计入 α）")
         if r.alpha_ok and r.t_plateau[1] > r.t_plateau[0]:
             lines.append(f"峰顶平台 {r.t_plateau[0]:.2f}…{r.t_plateau[1]:.2f} s"
                          f"（α ±{r.alpha_plateau_err * 1e6:.2f} mm²/s）")
