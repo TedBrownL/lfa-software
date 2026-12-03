@@ -226,6 +226,106 @@ check("按**各自零点**对齐" in md, "结论说明了平均的对齐方式")
 check("不计算 α/k" in md, "结论写明全窗口不算 α/k")
 
 print()
+print("=" * 72)
+print("[7] 大炮数（13 炮）：页数、下标标注、导出不截断")
+print("=" * 72)
+# 只测 2 炮是不够的：多位数下标与"标注条数上限"这两类缺陷，炮数小的时候
+# 根本走不到。13 炮是最坏情形里最小的一个（M₁₀ 起就是两位数下标）。
+from lfa.result_export import _label_tex, export_multi as _export_multi  # noqa: E402
+
+check(_label_tex("M₉M₁₀") == "$M_9M_{10}$",
+      "两位数下标一次收齐（原来逐字符转会得到 M_1_0 双重下标）",
+      _label_tex("M₉M₁₀"))
+check(_label_tex("M₁₀B′") == "$M_{10}B'$", "两位数下标 + 撇号",
+      _label_tex("M₁₀B′"))
+check(_label_tex("AM₁₃") == "$A M_{13}$", "两位数下标在段首", _label_tex("AM₁₃"))
+
+t13, y13, z13 = build_data(13)
+cfg13 = cfg_for(13, z13)
+mr13 = mp.build(cfg13, t13, y13, thermal_fn=ex.compute_thermal)
+check(mr13.ok and mr13.n == 13, "拆出 13 个单脉冲", f"n={mr13.n}")
+check(all(p.res.ok for p in mr13.pulses), "13 炮每炮都识别到峰",
+      f"{sum(p.res.ok for p in mr13.pulses)}/13")
+check(mr13.full.ok and len(mr13.full.intervals) == 14,
+      "全窗口 14 个区间（AM₁ + M₁M₂…M₁₂M₁₃ + M₁₃B′）",
+      f"{len(mr13.full.intervals)}")
+
+w13 = ResultWindow(t13, y13, cfg13, mr13.full, unit="C")
+w13.show()
+app.processEvents()
+check(len(w13.pages) == 15, "13 炮 → 15 页（全窗口 + 13 炮 + 平均）",
+      f"{len(w13.pages)}")
+check(w13.cb_page.count() == 15, "下拉框 15 条")
+w13.close()
+app.processEvents()
+
+# 关键：导出时喂给 band_layout 的条数必须等于真实区间数。
+# 旧代码在这里 min(len, 12)，13 炮的图少画两段横线，而 CSV/结论是全的。
+_seen: list[int] = []
+_orig_band = ex.band_layout
+
+
+def _spy(lo, hi, n_rows):
+    _seen.append(int(n_rows))
+    return _orig_band(lo, hi, n_rows)
+
+
+out13 = os.path.join(tempfile.gettempdir(), "_lfa_multi13_check.zip")
+if os.path.exists(out13):
+    os.remove(out13)
+ex.band_layout = _spy
+try:
+    _export_multi(out13, cfg13, mr13.pulses, mr13.avg, mr13.full, t13, y13,
+                  "C", smooth_level=0.5, baseline_c=mr13.baseline_c)
+finally:
+    ex.band_layout = _orig_band
+
+check(max(_seen) == 14, "导出图按 14 段画横线（不截断到 12）", f"max={max(_seen)}")
+with zipfile.ZipFile(out13) as z:
+    n13 = [n.split("/")[-1] for n in z.namelist()]
+    png13 = [n for n in n13 if n.endswith(".png")]
+    cfgj13 = json.loads(next(z.read(n) for n in z.namelist()
+                             if n.endswith("config.json")))
+check(len(png13) == 15, "13 炮导出 15 张 png", f"{len(png13)}")
+check("page15_average.png" in n13, "最后一页是 page15_average.png")
+check("page14_pulse13.png" in n13, "倒数第二页是 page14_pulse13.png")
+check(len(cfgj13["pages"]["pulses"]) == 13, "config 里 13 炮的记录",
+      f"{len(cfgj13['pages']['pulses'])}")
+check(len(cfgj13["pages"]["full"]["analysis"]["intervals"]) == 14,
+      "config 全窗口页 14 个区间")
+
+# GUI 的标注也不能压叠：这是用户实际盯着看的那张图。
+# 13 炮时 13 个 M 文字加 14 个区间标签，在 1680 px 宽的窗口里挤在一起，
+# 曾经压了 28 对（旧办法按序号奇偶抬两档，被峰高差抵消）。
+w13b = ResultWindow(t13, y13, cfg13, mr13.full, unit="C")
+w13b.resize(1680, 950)
+w13b.show()
+app.processEvents()
+w13b._redraw()
+app.processEvents()
+_txt = [it for it in w13b._markers + w13b._bands
+        if type(it).__name__ == "TextItem"]
+_rects = [(it.toPlainText(), it.mapRectToScene(it.boundingRect()))
+          for it in _txt]
+_hits = 0
+for _i in range(len(_rects)):
+    for _j in range(_i + 1, len(_rects)):
+        _inter = _rects[_i][1].intersected(_rects[_j][1])
+        if _inter.width() > 2 and _inter.height() > 2:
+            _hits += 1
+check(len(_txt) == 27, "GUI 全窗口页 27 个文字（13 峰 + 14 段）", f"{len(_txt)}")
+check(_hits == 0, "GUI 13 炮的标注文字互不压叠", f"{_hits} 对")
+_vb13 = w13b.plot.getViewBox()
+_axr13 = _vb13.sceneBoundingRect()
+_out13 = sum(1 for _t, _r in _rects
+             if (_r.top() < _axr13.top() - 2 or _r.bottom() > _axr13.bottom() + 2
+                 or _r.left() < _axr13.left() - 2 or _r.right() > _axr13.right() + 2))
+check(_out13 == 0, "GUI 13 炮的标注都在视图内", f"{_out13} 个越界")
+w13b.close()
+app.processEvents()
+os.remove(out13)
+
+print()
 if _fail:
     print(f"失败 {len(_fail)} 项：" + "、".join(_fail))
     sys.exit(1)

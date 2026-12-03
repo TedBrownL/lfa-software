@@ -62,6 +62,72 @@ def _csv_bytes(t: np.ndarray, temp_c: np.ndarray,
     return buf.getvalue().encode("utf-8-sig")
 
 
+def _stack_labels(fig, ax, artists, pad_px: float = 6.0, common_y=None):
+    """把一组文字标签按**实测包围盒**分层错开，避免互相压叠。
+
+    返回 ``(n_rows, dy_data)``：用了几行、每行在**当前纵轴尺度**下的
+    数据坐标抬升量。调用方要用它把纵轴上限抬高，否则最上一行出图幅。
+
+    ``common_y`` 不为 None 时，先把所有标签的锚点抬到这个**共同的** y：
+    峰点标签必须这么用。各峰锚在各自峰高上时，峰高单调递增（多脉冲
+    余温累积），"峰高差"会把分层抬升量抵消掉——实测 13 炮照旧压叠
+    23 px。统一基线之后，行号才是真正决定高度的东西。
+
+    偏移用 ``xytext`` 的**点**坐标加，不用数据坐标：数据坐标的偏移量
+    会随 ylim 变化（而下面正要抬高 ylim 给标签让位），点坐标不会。
+
+    为什么按实测宽度分层：多脉冲时横轴被拉长，相邻峰只隔 8 s，
+    而 "$M_10$ (72.676 s, 28.56 °C)" 宽 272 px、8 s 只有 178 px——
+    横排必然相撞。
+
+    抬升步长必须用**文字框实测高度**（9 pt 在 200 dpi 下约 26 px），
+    早期按 13 px 估会留下一半压叠。
+    """
+    if common_y is not None:
+        for a in artists:
+            a.xy = (a.xy[0], float(common_y))
+    fig.canvas.draw()
+    rend = fig.canvas.get_renderer()
+    bbs = [a.get_window_extent(renderer=rend) for a in artists]
+    if not bbs:
+        return 0, 0.0
+    rows = ex.label_rows([(b.x0, b.x1) for b in bbs])
+    step_px = max(b.height for b in bbs) + pad_px
+    inv = ax.transData.inverted()
+    y0 = float(inv.transform((0.0, 0.0))[1])
+    dy_data = abs(float(inv.transform((0.0, step_px))[1]) - y0)
+    # 1 px 折合多少 pt（dpi 换算），把"层间距"换成 xytext 的点偏移
+    step_pt = step_px * 72.0 / fig.dpi
+    for a, r in zip(artists, rows):
+        if not r:
+            continue
+        dx, dy = a.xyann if a.xyann is not None else (0.0, 0.0)
+        a.xyann = (dx, dy + step_pt * r)
+    return max(rows) + 1, dy_data
+
+
+def _clamp_h(fig, ax, pad_px: float = 4.0):
+    """把越出坐标区左右边界的文字水平推回去。
+
+    最边上的段标签会撞边：多脉冲时首段 ``AM₁`` 只有 0.69 s，标签居中
+    于 t≈0.34 s，而标签本身宽 100 px，左端就伸到纵轴外（实测 171 px
+    vs 轴左 180 px）。纵向已有 :func:`_stack_labels` 处理，横向靠这里。
+    """
+    fig.canvas.draw()
+    rend = fig.canvas.get_renderer()
+    axbb = ax.get_window_extent(rend)
+    for a in ax.texts:
+        bb = a.get_window_extent(renderer=rend)
+        dx = 0.0
+        if bb.x1 > axbb.x1 - pad_px:
+            dx = (axbb.x1 - pad_px) - bb.x1
+        elif bb.x0 < axbb.x0 + pad_px:
+            dx = (axbb.x0 + pad_px) - bb.x0
+        if dx:
+            ox, oy = a.xyann if a.xyann is not None else (0.0, 0.0)
+            a.xyann = (ox + dx * 72.0 / fig.dpi, oy)
+
+
 def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
                 unit: str, smooth_level: float,
                 cfg: ExperimentConfig | None = None,
@@ -121,9 +187,11 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
         ax.plot(tt_fit, yy_fit, color="#1f6feb", linewidth=1.4,
                 linestyle=(0, (6, 4)), label="二维线源模型拟合")
 
-    n_rows = 0
-    if res.ok and res.intervals:
-        n_rows = min(len(res.intervals), ex.MAX_BANDS)
+    # 区间数就是标注条数：界面上画几条，导出的图就画几条。
+    # 曾经用 min(len, MAX_BANDS) 硬截到 12 条，13 个脉冲的实验导出后
+    # 少画两段标注（CSV 与结论里是全的），图和数据对不上。宁可挤一点，
+    # 也不能静默丢信息。
+    n_rows = len(res.intervals) if (res.ok and res.intervals) else 0
 
     lo, hi = float(np.min(ys)), float(np.max(ys))
     # 模型曲线也框进纵轴——但必须用它**实际画出来的**范围，不能拿 amp 当高度。
@@ -147,32 +215,40 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
             ax.plot(px, py, linestyle="none", marker="o", markersize=8,
                     markerfacecolor="#1f6feb", markeredgecolor="white",
                     markeredgewidth=1.2, label="温度峰点", zorder=5)
-            # 标注高度错开：相邻两个峰的峰顶高度往往只差几 mK，文字框会互相
-            # 叠上（实测 M₄ 与 M₅ 的框重叠 161×26 px）。按序号奇偶把文字
-            # 抬到两档不同的高度，横向再近也不会碰到。
+            # 标注分层避让。旧办法按序号奇偶抬两档，多脉冲下峰高单调递增
+            # （余温累积），峰高差恰好抵消抬升量——实测 13 炮时 M₂/M₃ 的
+            # 文字框纵向压了 24 px、M₁₁/M₁₃ 压了 14 px，等于没分开。
+            #
+            # 现在按**实际文字宽度**分层：同层水平不相交即可并排。
+            # 宽度必须真的量出来：中部各峰间距约 8 s ≈ 590 px，而
+            # "$M_10$ (72.676 s, 28.56 °C)" 实测宽 272 px，靠字符数粗估
+            # 会明显偏小，量出来才知道能不能并排。
             span_y = max(hi - lo, 1e-9)
+            # 横轴必须先定下来再量文字位置：量包围盒用的是**当前**坐标变换，
+            # 此时 xlim 还是默认值（0~1），量出来的 x 全挤在一起，
+            # 分层就会把本该并排的标签叠起来（实测反而多出 5 对压叠）。
+            xlo = min(0.0, float(t[0])) - 0.01 * max(
+                float(t[-1]) - min(0.0, float(t[0])), 1e-3)
+            xhi = float(t[-1]) * 1.01
+            ax.set_xlim(xlo, xhi)
+            ax.set_ylim(ylo, yhi)
+            xy_l = []                  # 每个峰的文字锚点：锚在点的哪一侧
+            for x, yy in zip(px, py):
+                near_right = (x - xlo) / max(xhi - xlo, 1e-9) > 0.82
+                xy_l.append(near_right)
+            probes = []
             for i, (x, yy) in enumerate(zip(px, py), 1):
-                # 用 mathtext 写下标：微软雅黑没有 ₁₂ 这些字形，
-                # 直接写会渲染成方块。$M_1$ 由 matplotlib 的数学字体排。
                 txt = f"$M_{i}$ ({x:.3f} s, {yy:.2f} {unit_sym})"
                 # 靠近右边界时把文字翻到点的左侧：否则最后一个峰的标注
                 # 会顶出图幅（实测 M₃ 的框右端到 2410 px，图宽 2400）。
-                x0, x1 = ax.get_xlim()
-                near_right = (x - x0) / max(x1 - x0, 1e-9) > 0.82
-                # 奇偶两档：偶数号抬高一档（数据坐标里的固定高度差）。
-                #
-                # 两档的间距必须大于**一个文字行高**，否则贴着看仍然重叠：
-                # 实测 5 脉冲时 M₅ 靠近右边界、文字翻到左侧（宽 283 px），
-                # 与 M₄ 的框横向交叠 161 px，而原来的 0.043 跨度 ≈ 41 px
-                # 只比 27 px 的行高多出十几像素，噪声一来就压上 2 px。
-                # 抬到 0.075 跨度后净空约 33 px。
-                lift = span_y * (0.075 if i % 2 == 0 else 0.012)
-                ax.annotate(
-                    txt, xy=(x, yy + lift),
-                    xytext=(-8, 4) if near_right else (6, 4),
-                    textcoords="offset points",
+                near_right = xy_l[i - 1]
+                probes.append(ax.annotate(
+                    txt, xy=(x, yy), xytext=(-8, 4) if near_right
+                    else (6, 4), textcoords="offset points",
                     ha="right" if near_right else "left",
-                    fontsize=9, color="#1f6feb")
+                    fontsize=9, color="#1f6feb"))
+            n_pk_rows, pk_dy = _stack_labels(fig, ax, probes, common_y=hi)
+            peak_top = hi + pk_dy * n_pk_rows
 
         # 拟合曲线的峰：空心标记，只作对照，不参与区间与截取。
         # M 是实测曲线的峰，模型峰与之常不重合（实测最多差 3.7 s），两者
@@ -204,12 +280,12 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
             # 与曲线，看起来像标注线"插进"了数据里。
             ext_bottom = y_line - tick_h * 2.0
 
-            for iv in res.intervals[:len(rows)]:
+            for iv in res.intervals:
                 ax.plot([iv.t0, iv.t1], [y_line, y_line],
                         color="#333333", linewidth=1.3, zorder=4)
 
-            bounds = sorted({float(iv.t0) for iv in res.intervals[:len(rows)]}
-                            | {float(iv.t1) for iv in res.intervals[:len(rows)]})
+            bounds = sorted({float(iv.t0) for iv in res.intervals}
+                            | {float(iv.t1) for iv in res.intervals})
             for xx in bounds:
                 ax.plot([xx, xx], [y_line - tick_h, y_line + tick_h],
                         color="#333333", linewidth=1.3, zorder=4)
@@ -221,7 +297,12 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
             # 段标签：先按"标签宽度 ≤ 段宽"决定是否换行，避免文字压到相邻段。
             # M₁B′ 这类尾段往往只有 2 s 宽，一行 "M₁B′  2.1977 s" 的图宽
             # 会超过段宽，和 AM₁ 的标签撞在一起。
-            for iv in res.intervals[:len(rows)]:
+            #
+            # 但换行并不总够：多脉冲时 AM₁ 只有 0.69 s（≈4 px），任何横排
+            # 文字都比它宽（实测 9×67 px 的压叠）。所以最后统一按**实测
+            # 宽度**分层——短段标签借用相邻段标签两侧的空白，换一层写。
+            band_txts = []
+            for iv in res.intervals:
                 mid = (iv.t0 + iv.t1) / 2.0
                 seg_w = abs(iv.t1 - iv.t0)
                 label = f"{_label_tex(iv.label)}  {iv.duration:.4f} s"
@@ -231,13 +312,44 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
                 seg_px = ax_w_px * seg_w / (float(t[-1]) * 1.02 - min(0.0, float(t[0])))
                 if est_px > seg_px * 0.95:
                     label = f"{_label_tex(iv.label)}\n{iv.duration:.4f} s"
-                ax.text(mid, y_line + tick_h * 1.5, label,
-                        ha="center", va="bottom", fontsize=9,
-                        color="#222222", linespacing=1.25)
+                band_txts.append(ax.annotate(
+                    label, xy=(mid, y_line + tick_h * 1.5),
+                    xytext=(0, 0), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=9,
+                    color="#222222", linespacing=1.25))
+
+            n_bd_rows, bd_dy = _stack_labels(fig, ax, band_txts)
+            # 多出来的标签行要占地方：纵轴上限相应抬高，否则最上一行出图幅。
+            if n_bd_rows > 1:
+                yhi = max(yhi, peak_top) + bd_dy * (n_bd_rows - 1)
 
     ax.set_xlim(min(0.0, float(t[0])) - 0.01 * max(float(t[-1]) - min(0.0, float(t[0])), 1e-3),
                 float(t[-1]) * 1.01)
     ax.set_ylim(ylo, yhi)
+
+    # 标签层数多了以后，纵轴留白按"行数 × 行距"估会差出半个文字高
+    # （实测 13 炮的 M₁M₂ 标签顶出坐标区 8 px）。这里量一次实际包围盒，
+    # 把纵轴上限按**真实溢出像素**补上，最多迭代几次——比估算可靠。
+    def _fit_labels():
+        nonlocal yhi
+        items = [a for a in ax.texts]
+        for _ in range(4):
+            fig.canvas.draw()
+            rend = fig.canvas.get_renderer()
+            top = max((a.get_window_extent(renderer=rend).y1 for a in items),
+                      default=0.0)
+            ax_top = ax.get_window_extent(rend).y1
+            over = top - (ax_top - 2.0)
+            if over <= 0:
+                return
+            inv = ax.transData.inverted()
+            y_a = float(inv.transform((0.0, 0.0))[1])
+            y_b = float(inv.transform((0.0, over))[1])
+            yhi += abs(y_b - y_a)
+            ax.set_ylim(ylo, yhi)
+
+    _fit_labels()
+    _clamp_h(fig, ax)
     ax.set_xlabel("时间 / s（0 = 激光脉冲）", fontsize=12)
     ax.set_ylabel(f"温度 / {unit_sym}", fontsize=12)
     ax.tick_params(labelsize=10)
@@ -659,15 +771,28 @@ def _label_tex(label: str) -> str:
     能正确排下标，代价是要用 ``$...$`` 包起来并把下标写成 ``_n``。
 
     ``AM₁`` → ``$A M_1$``；``M₁B′`` → ``$M_1 B'$``；``M₁M₂`` → ``$M_1 M_2$``
+
+    **连续的下标数字必须合并成一个整体**（``M₉M₁₀`` → ``M_9 M_{10}``）。
+    早期逐字符转换，两位数下标会写成 ``M_9M_1_0``，matplotlib 报
+    ``Double subscript`` —— 9 炮以上的导出直接崩掉（实测 13 炮必现）。
     """
     sup = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
-    out = []
+    digits = set("₀₁₂₃₄₅₆₇₈₉")
+    out: list[str] = []
     i = 0
-    while i < len(label):
+    n = len(label)
+    while i < n:
         ch = label[i]
-        if ch in "₀₁₂₃₄₅₆₇₈₉":
-            out.append("_" + ch.translate(sup))
-        elif ch == "′":                      # 撇号用数学式里的 prime
+        if ch in digits:
+            # 把连续的下标数字一次性收齐
+            j = i
+            while j < n and label[j] in digits:
+                j += 1
+            num = label[i:j].translate(sup)
+            out.append(f"_{{{num}}}" if len(num) > 1 else f"_{num}")
+            i = j
+            continue
+        if ch == "′":                        # 撇号用数学式里的 prime
             out.append("'")
         elif ch == "A":
             out.append("A ")

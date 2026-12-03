@@ -79,8 +79,41 @@ BAND_Y = 0.34
 BAND_TOP_PAD = 0.16
 Y_BOTTOM_PAD = 0.12     # 曲线底部留白
 
-#: 标注横线最多画这么多条，再多会看不清；超出部分只在左栏文字里给
-MAX_BANDS = 12
+
+def label_rows(spans, max_rows: int = 12):
+    """给一组水平占用的文字标签分层，返回每个标签的行号。
+
+    ``spans`` 是 ``[(x0, x1), ...]``（像素或数据坐标，同一体系即可）。
+    同一行的标签水平不相交，所以可以直接并排写；相交的换到下一行。
+
+    为什么需要这个：旧办法按峰序号奇偶抬两档。多脉冲时每炮的峰高
+    单调递增（余温累积），峰高差恰好抵消了两档的抬升量——实测 13 炮
+    时 M₂ 与 M₃ 的框纵向压了 24 px，等于没分开。按**真实宽度**分层
+    才是稳的。
+
+    贪心：按左端排序，塞进第一个"同层都不相交"的行；层数超过
+    ``max_rows`` 时塞进最空的一行——宁可挤，也不把标签排出图幅。
+    """
+    spans = list(spans)
+    order = sorted(range(len(spans)), key=lambda i: spans[i][0])
+    occupied: list[list[tuple[float, float]]] = []
+    rows = [0] * len(spans)
+    for i in order:
+        a, b = float(spans[i][0]), float(spans[i][1])
+        for r, occ in enumerate(occupied):
+            if all(b <= c or a >= d for c, d in occ):
+                occ.append((a, b))
+                rows[i] = r
+                break
+        else:
+            if len(occupied) < max_rows:
+                occupied.append([(a, b)])
+                rows[i] = len(occupied) - 1
+            else:
+                r = min(range(len(occupied)), key=lambda k: len(occupied[k]))
+                occupied[r].append((a, b))
+                rows[i] = r
+    return rows
 
 
 def band_layout(lo: float, hi: float, n_rows: int):

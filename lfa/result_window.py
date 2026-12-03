@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
@@ -295,6 +295,11 @@ class ResultWindow(QMainWindow):
             pen=pg.mkPen("#1f6feb", width=1.2, style=Qt.PenStyle.DashLine))
         self._markers: list = []
         self._bands: list = []
+        #: 峰点文字（TextItem, x, 原始峰高）。分层避让要重排它们，
+        #: 所以单独记下来；重置时清空。
+        self._peak_txts: list = []
+        #: 区间标签（TextItem, 中心 x, 基准 y），同样要分层避让。
+        self._band_txts: list = []
         #: 拟合峰的空心标记与文字，与实测峰点分开存——两者语义不同，
         #: 混在一起会让"标记数 = 峰数"这类检查失效。
         self._fit_markers: list = []
@@ -439,6 +444,9 @@ class ResultWindow(QMainWindow):
         self._update_fit_curve()
         self._draw_annotations()
         self._apply_full_view()
+        # 视窗定了以后，峰点文字的**屏幕位置**才确定，分层避让才有意义。
+        # 放在 _apply_full_view 之前排的话，量到的是上一版视野的坐标。
+        self._layout_peak_labels()
 
     def _on_fit_toggled(self) -> None:
         """勾选框切换：拟合线变了，拟合峰标记必须跟着出现/消失。
@@ -500,9 +508,41 @@ class ResultWindow(QMainWindow):
             fpeak_y = self._fit_y_at(fpeak)
             if fpeak_y is not None:
                 lo, hi = min(lo, fpeak_y), max(hi, fpeak_y)
-        n_rows = min(len(self.res.intervals), ex.MAX_BANDS) if self.res.ok else 0
+        n_rows = len(self.res.intervals) if self.res.ok else 0
         ylo, yhi, _ = ex.band_layout(lo, hi, n_rows)
         vb.setYRange(ylo, yhi, padding=0)
+        # 峰点文字现在是分层堆叠的（最多十几行），_layout_peak_labels 之后
+        # 要再量一次，把纵轴上限抬够；这里先定个基础视野。
+        self._fit_view_for_labels(ylo, yhi)
+
+    def _fit_view_for_labels(self, ylo: float, yhi: float) -> None:
+        """把纵轴上限补到"最上面的标签也不出框"。
+
+        峰点文字与区间标签分层堆叠，层数取决于窗口宽度与炮数（13 炮
+        实测 5 层），按行数估算总差半个文字高。这里直接量场景包围盒、
+        迭代几次把上限顶到位。
+        """
+        vb = self.plot.getViewBox()
+        y_top = float(yhi)
+        # 抬高上限会改变像素↔数据的比例，进而改变层数（行间距按数据
+        # 坐标固定，行数不变，但每层占的像素变少），所以迭代而不是一次算完。
+        for _ in range(4):
+            vb.setYRange(ylo, y_top, padding=0)
+            self._layout_peak_labels()
+            texts = [it for it in self._markers + self._bands
+                     if type(it).__name__ == "TextItem"]
+            if not texts:
+                return
+            rect = vb.sceneBoundingRect()
+            span_px = abs(rect.height())
+            if span_px <= 0:
+                return
+            top = min(t.mapRectToScene(t.boundingRect()).top() for t in texts)
+            # 场景 y 轴向下增大：文字顶端 < 视图顶端 表示越出
+            over_px = rect.top() - top
+            if over_px <= 2:
+                return
+            y_top += (y_top - ylo) * over_px / span_px
 
     def _draw_annotations(self) -> None:
         for item in self._markers + self._bands + self._fit_markers:
@@ -510,6 +550,8 @@ class ResultWindow(QMainWindow):
         self._markers = []
         self._bands = []
         self._fit_markers = []
+        self._peak_txts = []
+        self._band_txts = []
 
         if not self.res.ok:
             return
@@ -525,6 +567,17 @@ class ResultWindow(QMainWindow):
         # ``self.t`` 不等，拿它和 ``self.t`` 配对趋势上是错的（早期就是这么写的，
         # 于是永远走 else 分支、退回固定的 ``p.temp_c``，滑条一动点就浮出线外）。
         unit_sym = "K" if self.unit == "K" else "°C"
+        # 峰点文字的**共同基线**：所有 M 标注从同一条水平线起排。
+        # 各锚各的峰高时，峰高随余温单调递增，"峰高差"会把分层间距
+        # 抵消掉（实测 13 炮时 M₃ 与 M₅ 仍压 5 px、M₅ 与 M₇ 压 19 px）。
+        y_base = max((p_y for p_y in
+                      (self._curve_y_at(p.t) for p in self.res.peaks)),
+                     default=0.0) if self.res.peaks else 0.0
+        # 靠近右边界的峰，文字要翻到点的**左侧**（右锚）。否则文字整块
+        # 伸出视图右边界（实测 M₁₁~M₁₃ 的右端到 1393 px，视图右界 1368 px）。
+        # 导出的 PNG 一直是这么做的，界面这边漏了这一步。
+        xlo_v, xhi_v = self.plot.getViewBox().viewRange()[0]
+        x_span_v = max(xhi_v - xlo_v, 1e-9)
         for i, p in enumerate(self.res.peaks, 1):
             x = p.t
             y = self._curve_y_at(x)
@@ -534,13 +587,16 @@ class ResultWindow(QMainWindow):
             self.plot.addItem(dot)
             self._markers.append(dot)
 
+            near_right = (x - xlo_v) / x_span_v > 0.72
             txt = pg.TextItem(
                 f"M{_sub(i)} ({x:.3f} s, {y:.2f} {unit_sym})",
-                color="#1f6feb", anchor=(0.0, 1.2))
+                color="#1f6feb",
+                anchor=(1.0 if near_right else 0.0, 1.2))
             txt.setFont(QFont("Microsoft YaHei", 8))
-            txt.setPos(x, y)
+            txt.setPos(x, y_base)
             self.plot.addItem(txt)
             self._markers.append(txt)
+            self._peak_txts.append((txt, x, y_base))
 
         # ---- 拟合曲线的峰：空心标记，只作对照，不参与区间与截取 ----
         # M 是**实测**曲线的峰，模型峰的横坐标往往与之不同（实测最多差 3.7 s）。
@@ -567,6 +623,58 @@ class ResultWindow(QMainWindow):
             self._fit_markers.append(ftxt)
 
         self._draw_bands()
+
+    def _layout_peak_labels(self) -> None:
+        """把峰点文字与区间标签按**实测宽度**分层，避免互相压叠。
+
+        为什么不能按序号奇偶抬两档（旧办法）：多脉冲时各峰锚在各自的
+        峰高上，而峰高随余温单调递增，"峰高差"会把两档的抬升量抵消掉。
+        实测 13 炮时相邻文字的框纵向压了 4~14 px，等于没分开。
+
+        做法与导出的 PNG 完全同源（:func:`lfa.experiment.label_rows`），
+        保证"界面看到的"和"导出的"是同一套排布。窗口尺寸变了要重排，
+        所以由 resizeEvent 再次调用。
+        """
+        self._stack_text_items(self._peak_txts)
+        self._stack_text_items(self._band_txts)
+
+    def _stack_text_items(self, items: list) -> None:
+        """``items`` 是 ``[(TextItem, x, base_y), ...]``，就地**纵向分层**。
+
+        只管纵向：横向不在这里做。锚点在绘制阶段就按位置定好
+        （见 :meth:`_draw_annotations` / :meth:`_draw_bands`）——靠右的
+        用右锚、靠左的用左锚，文字朝图内生长，天然不越界；在这里再改锚
+        会把已经算好的横向跨度打乱（实测改锚后区间标签又出现 3 对压叠）。
+        这与导出 PNG 的分工一致：那里也是绘制前定锚、绘制后按实测宽度分层。
+
+        同一行内水平不相交的并排（行号 0），相交的抬到下一行。
+        """
+        if not items:
+            return
+        vb = self.plot.getViewBox()
+        if vb.sceneBoundingRect().width() <= 0:
+            return
+        for txt, x, y_base in items:
+            txt.setPos(x, y_base)
+
+        self.plot.getPlotItem().update()
+        spans, heights = [], []
+        for txt, _x, _y in items:
+            sc = txt.mapRectToScene(txt.boundingRect())
+            spans.append((sc.left(), sc.right()))
+            heights.append(sc.height())
+        rows = ex.label_rows(spans)
+        # 行距取**实测文字框高** + 2 px 净空。pyqtgraph 的 TextItem 的
+        # boundingRect 在场景坐标里偏高（实测约 19 px 而非 15 px），
+        # 按 17 px 估会留下 4 px 的压叠（实测 29 对里全是 4 px）。
+        step_px = (max(heights) if heights else 19.0) + 2.0
+        y0s = vb.mapViewToScene(QPointF(0.0, 0.0)).y()
+        y1s = vb.mapViewToScene(QPointF(0.0, 1.0)).y()
+        unit_px = abs(y1s - y0s)
+        if not np.isfinite(unit_px) or unit_px <= 0:
+            return
+        for (txt, x, y_base), r in zip(items, rows):
+            txt.setPos(x, y_base + r * step_px / unit_px)
 
     def _curve_y_at(self, x: float) -> float:
         """**画出来的那条折线**在横坐标 ``x`` 处的值。
@@ -665,14 +773,23 @@ class ResultWindow(QMainWindow):
 
         # 标签写在横线**之上**：横线已抬到曲线最高点上方 0.34 跨度处，
         # 与峰点的 M 坐标文字之间留了近 0.2 跨度，不会再压上去。
+        # 锚点按位置定：靠右的右锚（否则 M₁₃B′ 的右端顶出视图右界），
+        # 靠左的左锚，其余居中。横向的可见性靠锚点保证，不靠事后平移。
+        xlo_v, xhi_v = self.plot.getViewBox().viewRange()[0]
+        x_span_v = max(xhi_v - xlo_v, 1e-9)
+        y_base = y_line + tick_h
         for iv in self.res.intervals:
+            mid = (iv.t0 + iv.t1) / 2.0
+            rel = (mid - xlo_v) / x_span_v
+            ax_x = 1.0 if rel > 0.72 else (0.0 if rel < 0.06 else 0.5)
             label = pg.TextItem(
                 f"{iv.label}  {iv.duration:.4f} s",
-                color="#222222", anchor=(0.5, -0.12))
+                color="#222222", anchor=(ax_x, -0.12))
             label.setFont(QFont("Microsoft YaHei", 8))
-            label.setPos((iv.t0 + iv.t1) / 2, y_line + tick_h)
+            label.setPos(mid, y_base)
             self.plot.addItem(label)
             self._bands.append(label)
+            self._band_txts.append((label, mid, y_base))
 
     def _on_smooth(self, value: int) -> None:
         self.lbl_smooth.setText(f"{value / 100.0:.2f}")
@@ -714,6 +831,11 @@ class ResultWindow(QMainWindow):
         self.lbl_export.setStyleSheet("color:#1a7f37;")
 
     # ---------------- 生命周期 ----------------
+    def resizeEvent(self, event) -> None:                              # noqa: N802
+        # 窗口宽度变了，文字的相对宽度也变了：原来能并排的可能撞上，
+        # 原来撞上的可能分得开。重新排一次。
+        super().resizeEvent(event)
+        self._layout_peak_labels()
     def closeEvent(self, event) -> None:                                # noqa: N802
         # 通知主界面"结果窗口已关闭"，主界面据此恢复「开始实验」
         parent = self.parent()
