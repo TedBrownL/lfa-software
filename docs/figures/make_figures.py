@@ -91,96 +91,107 @@ def arrow(ax, p0, p1, color=C_MECH, lw=1.5, style="-|>", ls="-", rad=0.0,
 # --------------------------------------------------------------------------
 
 def fig1():
+    """系统组成。按剖视画：激光从正面入、测温仪从背面偏心取温。"""
     fig, ax = plt.subplots(figsize=(11.0, 6.22))
     ax.set_xlim(0, 152)
     ax.set_ylim(0, 88)
     ax.axis("off")
     texts = []
 
-    # ---- 光路行（上）----
-    texts += box(ax, 4, 68, 34, 15, "1064 nm 连续激光器", "MIL-V-1064  CW",
-                 edge=C_LASER, fs=11)
-    # 光束
-    ax.add_patch(FancyArrowPatch((38, 75.5), (116, 75.5),
+    # ---- 正面：激光器 → 挡片 → 样品 ----
+    texts += box(ax, 2, 54, 30, 15, "1064 nm 连续激光器", "MIL-V-1064  CW",
+                 edge=C_LASER, fs=10.0)
+    ax.add_patch(FancyArrowPatch((32.5, 61.5), (62.0, 61.5),
                                  arrowstyle="-|>", mutation_scale=15,
                                  linewidth=2.6, color=C_LASER, zorder=1))
-    texts.append(ax.text(74, 78.6, "激光束", ha="center", va="bottom",
-                         fontsize=9.5, color=C_LASER))
+    texts.append(ax.text(47, 64.4, "激光束（正面入射）", ha="center",
+                         va="bottom", fontsize=9.0, color=C_LASER))
 
-    # 挡片
-    ax.add_patch(Rectangle((61.4, 68.5), 1.8, 14, facecolor="#374151",
+    ax.add_patch(Rectangle((55.2, 52.0), 1.9, 19.0, facecolor="#374151",
                            edgecolor="#111827", zorder=3))
-    texts.append(ax.text(62.3, 84.2, "挡片", ha="center", va="bottom",
-                         fontsize=9.5, color="#111827"))
+    texts.append(ax.text(56.15, 72.4, "挡片", ha="center", va="bottom",
+                         fontsize=9.0, color="#111827"))
 
-    # 样品 + 样品架
-    ax.add_patch(Rectangle((116.5, 67), 2.6, 17, facecolor="#dbeafe",
-                           edgecolor="#1e40af", linewidth=1.6, zorder=3))
-    texts.append(ax.text(117.8, 85.4, "样品", ha="center", va="bottom",
-                         fontsize=9.5, color="#1e40af"))
-    ax.add_patch(Rectangle((111, 63), 13.5, 23, facecolor="none",
+    # ---- 样品：竖直薄板，厚度方向放大 ----
+    ax.add_patch(Rectangle((64.6, 42.0), 2.2, 40.0, facecolor="#dbeafe",
+                           edgecolor="#1e40af", linewidth=1.7, zorder=3))
+    ax.add_patch(Circle((65.7, 61.5), 1.3, facecolor=C_LASER, edgecolor="none",
+                        alpha=0.85, zorder=4))
+    texts.append(ax.text(65.7, 83.2, "样品 Ø100 × 0.5 mm",
+                         ha="center", va="bottom", fontsize=8.6,
+                         color="#1e40af"))
+    texts.append(ax.text(63.9, 44.2, "正面", ha="right", va="center",
+                         fontsize=8.2, color=C_LASER))
+    texts.append(ax.text(67.5, 44.2, "背面", ha="left", va="center",
+                         fontsize=8.2, color=C_DATA))
+    ax.add_patch(Rectangle((61.0, 38.0), 10.0, 47.0, facecolor="none",
                            edgecolor="#9ca3af", linestyle=(0, (5, 3)),
-                           linewidth=1.3, zorder=2))
-    ax.add_patch(Circle((117.8, 75.5), 1.15, facecolor=C_LASER,
-                        edgecolor="none", alpha=0.85, zorder=4))
-    texts.append(ax.text(117.8, 60.2, "圆形样品架（样品厚 d）",
-                         ha="center", va="top", fontsize=9, color="#6b7280"))
+                           linewidth=1.2, zorder=2))
+    texts.append(ax.text(66.0, 35.6, "圆形样品架", ha="center", va="top",
+                         fontsize=8.2, color="#6b7280"))
 
-    # 测温仪 + 视线
-    texts += box(ax, 128, 30, 21, 14, "红外测温仪", "Optris CT4ML",
-                 edge=C_DATA, fs=11)
-    ax.add_patch(FancyArrowPatch((132, 44.5), (119.2, 70.0),
-                                 arrowstyle="<|-|>", mutation_scale=11,
-                                 linewidth=1.2, color=C_DATA,
+    # ---- 背面：测温仪（偏心 r 处取温）----
+    texts += box(ax, 94, 30, 24, 14, "红外测温仪", "Optris CT4ML",
+                 edge=C_DATA, fs=10.0)
+    y_meas = 53.0
+    ax.plot([67.0], [y_meas], marker="o", markersize=5.0,
+            markerfacecolor=C_DATA, markeredgecolor="white", zorder=5)
+    ax.add_patch(FancyArrowPatch((67.4, y_meas), (93.6, 38.0),
+                                 arrowstyle="-|>", mutation_scale=11,
+                                 linewidth=1.3, color=C_DATA,
                                  linestyle=(0, (4, 3)), zorder=1))
-    texts.append(ax.text(128.6, 52.5, "视场落点\n半径 r", ha="center",
-                         va="center", fontsize=9, color=C_DATA))
+    texts.append(ax.text(80.5, 48.6, "背面偏心取温\n（距光轴 r）", ha="center",
+                         va="center", fontsize=8.4, color=C_DATA,
+                         linespacing=1.5))
 
-    # ---- 执行行（中）----
-    texts += box(ax, 44, 47, 16, 12, "推拉电磁铁", "行程 → 挡片",
-                 edge=C_MECH, fs=10.5)
-    arrow(ax, (52, 59.4), (57.5, 66.5), color=C_MECH, label="推/拉",
-          loff=(-5.0, 0.4))
+    ax.annotate("", xy=(70.8, 61.5), xytext=(70.8, y_meas),
+                arrowprops=dict(arrowstyle="<|-|>", color="#111827", lw=1.1,
+                                shrinkA=0, shrinkB=0))
+    texts.append(ax.text(71.4, 57.2, "r", ha="left", va="center", fontsize=10.5,
+                         color="#111827", style="italic"))
 
-    texts += box(ax, 22, 47, 16, 12, "继电器模块", "COM / NO",
-                 edge=C_CTRL, fs=10.5)
-    arrow(ax, (38.4, 53), (43.4, 53), color=C_CTRL, label="通断",
-          loff=(0, 2.2))
+    # ---- 执行链：电磁铁 → 挡片 ----
+    texts += box(ax, 26, 24, 20, 12, "推拉电磁铁", "行程 → 挡片",
+                 edge=C_MECH, fs=9.4)
+    arrow(ax, (42.6, 36.6), (54.2, 50.6), color=C_MECH, label="推 / 拉",
+          loff=(-5.8, 0.4))
 
-    # ---- 控制行（下）----
-    texts += box(ax, 19.5, 27, 20.5, 12, "Arduino UNO R3", "固件 v1.0",
-                 edge=C_CTRL, fs=9.6)
-    arrow(ax, (30, 39.4), (30, 46.4), color=C_CTRL, label="D7",
-          loff=(3.6, 0))
+    texts += box(ax, 3, 24, 19, 12, "继电器模块", "COM / NO",
+                 edge=C_CTRL, fs=9.4)
+    arrow(ax, (22.6, 30), (25.4, 30), color=C_CTRL, label="通断", loff=(0, 2.6))
 
-    texts += box(ax, 22, 6, 16, 12, "上位机 PC", "LFA 测量软件",
-                 edge=C_CTRL, fs=10.5)
-    arrow(ax, (28.4, 18.4), (28.4, 26.4), color=C_CTRL,
-          label="USB 串口", loff=(9.4, 0))
+    texts += box(ax, 3, 4, 21, 12, "Arduino UNO R3", "固件 v1.0",
+                 edge=C_CTRL, fs=9.0)
+    arrow(ax, (13.5, 16.4), (13.5, 23.6), color=C_CTRL, label="D7", loff=(3.4, 0))
 
-    # PC → 测温仪（数据）
-    ax.plot([40.6, 138.5], [12, 12], color=C_DATA, linewidth=1.5,
-            linestyle="-", zorder=1)
-    ax.plot([138.5, 138.5], [12, 29.4], color=C_DATA, linewidth=1.5, zorder=1)
-    arrow(ax, (138.5, 20.5), (138.5, 29.4), color=C_DATA)
-    texts.append(ax.text(88, 9.2, "USB 虚拟串口：温度数据流（约 6.5 kHz）",
-                         ha="center", va="center", fontsize=9.5, color=C_DATA,
-                         bbox=dict(boxstyle="round,pad=0.2", fc="white",
-                                   ec="none")))
+    texts += box(ax, 92, 4, 22, 12, "上位机 PC", "LFA 测量软件",
+                 edge=C_CTRL, fs=9.4)
+    ax.plot([92, 24.6], [8.0, 8.0], color=C_CTRL, linewidth=1.4, zorder=1)
+    ax.plot([24.6, 24.6], [8.0, 6.6], color=C_CTRL, linewidth=1.4, zorder=1)
+    texts.append(ax.text(56, 9.6, "USB 串口（PULL / DONE）", ha="center",
+                         va="bottom", fontsize=8.2, color=C_CTRL))
 
-    # ---- 图例 / 说明 ----
+    # PC → 测温仪
+    ax.plot([103, 108], [16.4, 16.4], color=C_DATA, linewidth=1.4, zorder=1)
+    ax.plot([108, 108], [16.4, 29.4], color=C_DATA, linewidth=1.4, zorder=1)
+    arrow(ax, (108, 22), (108, 29.4), color=C_DATA)
+    texts.append(ax.text(110.0, 21.0, "温度数据流\n≈6.5 kHz", ha="left",
+                         va="center", fontsize=8.0, color=C_DATA,
+                         linespacing=1.4))
+
+    # ---- 图例（右上）----
     lg = [(C_LASER, "光路"), (C_CTRL, "控制"), (C_DATA, "数据"), (C_MECH, "机械")]
     for i, (c, name) in enumerate(lg):
-        x = 88 + i * 14
-        ax.plot([x, x + 5], [48.5, 48.5], color=c, linewidth=2.4)
-        texts.append(ax.text(x + 6, 48.5, name, ha="left", va="center",
-                             fontsize=9.5, color=c))
+        yy = 80 - i * 7.0
+        ax.plot([136, 141], [yy, yy], color=c, linewidth=2.4)
+        texts.append(ax.text(142, yy, name, ha="left", va="center",
+                             fontsize=8.6, color=c))
 
-    texts.append(ax.text(44, 42.5,
-                         "控制链：PC → USB → UNO(D7) → 继电器 → 电磁铁 → 挡片\n"
-                         "零点取 UNO 记录的通电瞬间（板载 micros），不含 USB 延迟",
-                         ha="left", va="top", fontsize=9, color="#374151",
-                         linespacing=1.7))
+    texts.append(ax.text(122, 52.0,
+                         "控制链\nPC → USB → UNO(D7)\n→ 继电器 → 电磁铁\n→ 挡片\n\n"
+                         "零点取 UNO 记录的\n通电瞬间（板载 micros），\n不含 USB 延迟",
+                         ha="left", va="top", fontsize=7.8, color="#374151",
+                         linespacing=1.6))
 
     ax.set_title("", pad=2)
     return fig, texts
@@ -302,60 +313,90 @@ def fig3():
     bx = fig.add_subplot(gs[1])
     texts = []
 
-    # ---- 左：俯视几何 ----
-    ax.set_xlim(-1.55, 1.55)
-    ax.set_ylim(-1.35, 1.55)
+    # ---- 左：剖视几何（激光在正面、测温在背面偏心）+ 俯视内嵌 ----
+    ax.set_xlim(-1.62, 1.62)
+    ax.set_ylim(-1.30, 1.62)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    ax.add_patch(Circle((0, 0), 1.28, facecolor="#eef2f7",
-                        edgecolor="#94a3b8", linewidth=1.6))
-    ax.text(0, -1.16, "样品（圆形，直径约 25 mm）", ha="center", va="center",
-            fontsize=9.2, color="#475569")
-    texts.append(ax.texts[-1])
+    # 光轴
+    ax.plot([-1.58, 1.40], [0, 0], color="#9ca3af", linewidth=0.9,
+            linestyle=(0, (5, 4)), zorder=1)
 
-    # 光斑
-    ax.add_patch(Circle((0, 0), 0.155, facecolor=C_LASER, alpha=0.85,
-                        edgecolor="#7f1d1d", linewidth=1.0, zorder=3))
-    texts.append(ax.text(0.0, 0.24, "激光光斑", ha="center", va="bottom",
-                         fontsize=9.2, color=C_LASER))
+    # 样品：竖直薄板。厚度 0.5 mm 与直径 100 mm 相差 200 倍，按真实比例
+    # 画就是一条线，故厚度方向放大，并在标注里写明。
+    ax.add_patch(Rectangle((-0.055, -1.08), 0.11, 2.16, facecolor="#dbeafe",
+                           edgecolor="#1e40af", linewidth=1.5, zorder=3))
+    texts.append(ax.text(0.12, 0.98, "样品\nØ100 mm × 0.5 mm\n（厚度放大）",
+                         ha="left", va="center", fontsize=8.6, color="#1e40af",
+                         linespacing=1.5))
 
-    # 测温点
-    ax.add_patch(Circle((0.92, 0), 0.085, facecolor=C_DATA, edgecolor="white",
-                        linewidth=1.1, zorder=4))
-    texts.append(ax.text(0.92, -0.19, "测温点", ha="center", va="top",
-                         fontsize=9.2, color=C_DATA))
+    # 激光：从正面沿轴向打到中心
+    ax.add_patch(FancyArrowPatch((-1.54, 0), (-0.11, 0),
+                                 arrowstyle="-|>", mutation_scale=13,
+                                 linewidth=2.3, color=C_LASER, zorder=4))
+    texts.append(ax.text(-1.52, 0.085, "激光 1064 nm", ha="left", va="bottom",
+                         fontsize=8.8, color=C_LASER))
+    texts.append(ax.text(-0.09, -0.07, "正面", ha="right", va="top",
+                         fontsize=8.4, color=C_LASER))
+    texts.append(ax.text(0.09, -0.07, "背面", ha="left", va="top",
+                         fontsize=8.4, color=C_DATA))
 
-    # r 标注
-    ax.annotate("", xy=(0.0, 0.0), xytext=(0.92, 0.0),
-                arrowprops=dict(arrowstyle="<|-|>", color="#111827", lw=1.4,
-                                shrinkA=8, shrinkB=10))
-    texts.append(ax.text(0.46, 0.085, "r", ha="center", va="bottom",
-                         fontsize=13, color="#111827", style="italic"))
+    # 测温仪：在背面、距光轴 r 处取温
+    y_r = 0.44
+    irx, irw, irh = 1.02, 0.56, 0.27
+    iry = y_r - irh / 2
+    ax.add_patch(FancyBboxPatch((irx, iry), irw, irh,
+                                boxstyle="round,pad=0.02,rounding_size=0.05",
+                                facecolor=C_FILL, edgecolor=C_DATA,
+                                linewidth=1.1, zorder=5))
+    texts.append(ax.text(irx + irw / 2, iry + irh / 2, "红外\n测温仪",
+                         ha="center", va="center", fontsize=8.2,
+                         color="#111827", linespacing=1.4, zorder=6))
+    ax.annotate("", xy=(0.075, y_r), xytext=(irx - 0.03, y_r),
+                arrowprops=dict(arrowstyle="-|>", color=C_DATA, lw=1.2,
+                                linestyle=(0, (4, 3))))
+    ax.plot([0.075], [y_r], marker="o", markersize=4.6,
+            markerfacecolor=C_DATA, markeredgecolor="white", zorder=6)
+    texts.append(ax.text(0.55, y_r + 0.075, "背面视场", ha="center",
+                         va="bottom", fontsize=8.0, color=C_DATA))
 
-    # 厚度小图（右下角内嵌）
-    ix, iy, iw, ih = 0.52, 0.30, 0.44, 0.26
-    ax.add_patch(Rectangle((ix, iy), iw, ih, transform=ax.transAxes,
-                           facecolor="white", edgecolor="#cbd5e1",
-                           linewidth=1.0, zorder=6))
-    ax.text(ix + 0.015, iy + ih - 0.035, "侧视：样品厚度 d", transform=ax.transAxes,
-            fontsize=8.8, color="#475569", va="top", zorder=7)
-    ax.plot([ix + 0.06, ix + 0.34], [iy + 0.10, iy + 0.10], transform=ax.transAxes,
-            color="#1e40af", linewidth=3.0, zorder=7)
-    ax.annotate("", xy=(ix + 0.30, iy + 0.10), xytext=(ix + 0.40, iy + 0.10),
-                xycoords=ax.transAxes, textcoords=ax.transAxes,
-                arrowprops=dict(arrowstyle="-|>", color=C_LASER, lw=1.4), zorder=7)
-    ax.text(ix + 0.375, iy + 0.155, "激光", transform=ax.transAxes, fontsize=8.2,
-            color=C_LASER, ha="center", va="bottom", zorder=7)
-    ax.text(ix + 0.20, iy + 0.035, "d = 0.5 mm", transform=ax.transAxes,
-            fontsize=8.2, color="#1e40af", ha="center", va="bottom", zorder=7)
+    # r 标注：沿背面从光轴量到测点
+    ax.annotate("", xy=(0.30, 0.0), xytext=(0.30, y_r),
+                arrowprops=dict(arrowstyle="<|-|>", color="#111827", lw=1.2,
+                                shrinkA=0, shrinkB=0))
+    texts.append(ax.text(0.335, y_r / 2, "r ≈ 10 mm", ha="left", va="center",
+                         fontsize=8.8, color="#111827"))
 
-    ax.set_title("俯视：光斑与测温点的几何关系", fontsize=11.5, pad=8)
-    texts.append(ax.text(-1.52, 1.50,
-                         "模型假设：无限大平面 + 中心点源，\n"
-                         "α 只依赖峰时刻 t$_{peak}$、脉宽 t$_0$ 与半径 r",
-                         ha="left", va="top", fontsize=8.8, color="#374151",
-                         linespacing=1.6))
+    # 俯视内嵌：按真实比例 r/Ø = 0.1，直观说明 r 相对样品很小
+    axi = ax.inset_axes([0.01, 0.01, 0.30, 0.36])
+    axi.set_xlim(-0.62, 0.62)
+    axi.set_ylim(-0.72, 0.60)
+    axi.set_aspect("equal")
+    axi.axis("off")
+    axi.add_patch(Circle((0, 0), 0.48, facecolor="#eef2f7",
+                         edgecolor="#94a3b8", linewidth=1.0))
+    axi.add_patch(Circle((0, 0), 0.045, facecolor=C_LASER, alpha=0.85,
+                         edgecolor="none"))
+    axi.plot([0.096], [0], marker="o", markersize=4.4,
+             markerfacecolor=C_DATA, markeredgecolor="white", zorder=5)
+    axi.annotate("", xy=(0.0, 0.0), xytext=(0.096, 0.0),
+                 arrowprops=dict(arrowstyle="<|-|>", color="#111827", lw=0.9,
+                                 shrinkA=2, shrinkB=2))
+    texts.append(axi.text(0.17, 0.075, "r", fontsize=7.6, style="italic",
+                          color="#111827"))
+    texts.append(axi.text(-0.10, 0.14, "光斑", fontsize=7.0, color=C_LASER,
+                          ha="center"))
+    texts.append(axi.text(0, -0.58, "俯视", ha="center", va="center",
+                          fontsize=7.6, color="#475569"))
+
+    texts.append(ax.text(-1.60, 1.60,
+                         "模型假设：无限大平面 + 中心点源；\n"
+                         "d = 0.5 mm 使厚度方向约 4 ms 即均衡，\n"
+                         "故背面温度场 ≈ 面内二维扩散场；\n"
+                         "r = 10 mm 远小于 Ø100/2，边界可忽略",
+                         ha="left", va="top", fontsize=7.8, color="#374151",
+                         linespacing=1.55))
 
     # ---- 右：模型曲线与 4:1 截取 ----
     from lfa import experiment as ex
