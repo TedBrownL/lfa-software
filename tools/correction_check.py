@@ -77,8 +77,25 @@ def main() -> int:
 
     # 上一轮测试可能把设备平均时间改成 100 ms（那是写设备成功的证明），
     # 这里先恢复成 LFA 推荐值，否则 [4] 的告警对话会把流程打断。
-    win._write_device_settings(avg_ms=1, hold=0)
+    #
+    # 注意：这一步本身就在测"没拿到设备状态时不能崩"——没插 USB 时
+    # ``_signal_state`` 是 None，旧代码会在 _sync_avg_spinbox 里下标它而抛
+    # TypeError。所以它必须留在这里，且失败要如实报出来。
+    print("[0] 写入设备设置（无设备时也不许抛异常）")
+    try:
+        win._write_device_settings(avg_ms=1, hold=0)
+        check(True, "写入设置未抛异常")
+    except Exception as exc:                                        # noqa: BLE001
+        check(False, "写入设置未抛异常", f"{type(exc).__name__}: {exc}")
     app.processEvents()
+
+    if getattr(win, "_signal_state", None) is None:
+        print()
+        print("SKIP 未检测到测温仪（_signal_state 为 None）。")
+        print("     本脚本的 [1]~[6] 需要真实设备才能验证，已跳过。")
+        print("     无硬件时请改跑 tools/experiment_flow_check.py（用桩设备）。")
+        win.close()
+        return 0 if not _fail else 1
 
     print("[1] 启动后自动读取设备设置（不应阻塞窗口显示）")
     t0 = time.perf_counter()

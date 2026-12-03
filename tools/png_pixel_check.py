@@ -47,6 +47,13 @@ def main():
     t, y = synth(2)
     cfg = ExperimentConfig(pulse_count=2, pulse_width_s=0.1, material="不锈钢")
     res = ex.analyze(t, y, cfg)
+    # 必须自己按 res.window 截取，和 result_export.export_result 做的一样。
+    # 早先直接把 12 s 全段喂进 _render_png，标注横线只覆盖 0~5.8 s（截取窗口），
+    # 而横轴铺的是 0~12 s，于是横线只画到轴宽 47.6% 就被判成"断成两条"——
+    # 那是测试自己的 bug，不是出图的 bug。
+    if res.window is not None:
+        keep = (t >= res.window[0]) & (t <= res.window[1])
+        t, y = t[keep], y[keep]
     png = _render_png(t, y, res, "C", 0.5, cfg)
     with open(OUT, "wb") as fh:
         fh.write(png)
@@ -60,13 +67,16 @@ def main():
     print(f"尺寸 {w}x{h}  {len(png)/1024:.0f} KB")
     ok = True
 
-    # 复算坐标轴的像素边界（与 _render_png 的 subplots_adjust 一致）
-    top_frac, bot_frac = 0.885, 0.115
+    # 复算坐标轴的像素边界（与 _render_png 的 subplots_adjust 一致）。
+    # 必须与出图代码逐字对应：早先这里写 bot_frac=0.115，而出图用的是
+    # bottom=0.175，于是取样区比真实坐标区多出 80 行、把**下轴脊线**也框了
+    # 进来——那根脊线横贯 100% 轴宽，被误判成"第二条标注横线"。
+    top_frac, bot_frac = 0.885, 0.175
     left_frac, right_frac = 0.075, 0.975
-    ax_top = int((1 - top_frac) * h)
-    ax_bot = int((1 - bot_frac) * h)
-    ax_l = int(left_frac * w)
-    ax_r = int(right_frac * w)
+    ax_top = int((1 - top_frac) * h) + 3
+    ax_bot = int((1 - bot_frac) * h) - 3
+    ax_l = int(left_frac * w) + 3
+    ax_r = int(right_frac * w) - 3
 
     dr = dark_rows(img)
     # 1) 图题：坐标区上方的空白带里必须有深色文字

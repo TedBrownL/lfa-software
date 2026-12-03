@@ -21,6 +21,8 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
+from .units import subscript as _sub
+
 # --------------------------------------------------------------------------
 # 材料预设
 # --------------------------------------------------------------------------
@@ -248,19 +250,6 @@ def peak_on_curve(t: np.ndarray, y: np.ndarray,
     return float(t[i]), float(s[i]), i
 
 
-def peak_height(t: np.ndarray, y: np.ndarray, i_peak: int,
-                level: float = PEAK_SMOOTH_LEVEL) -> tuple[float, float]:
-    """峰高：平滑曲线在 ``i_peak`` 处的值。返回 ``(峰高, 平滑窗宽s)``。
-
-    与 :func:`peak_on_curve` 同一套规则，供只知道索引的调用方使用。
-    """
-    s = smooth_series(y, level)
-    n = y.size
-    fs = (n - 1) / max(float(t[-1] - t[0]), 1e-9) if n > 1 else 1.0
-    w = smooth_level_to_width(n, level)
-    return float(s[i_peak]), float(w / max(fs, 1e-9))
-
-
 # --------------------------------------------------------------------------
 # 峰值识别
 # --------------------------------------------------------------------------
@@ -331,33 +320,6 @@ def _local_max(y: np.ndarray) -> np.ndarray:
         return m
     m[1:-1] = (y[1:-1] > y[:-2]) & (y[1:-1] >= y[2:])
     return m
-
-
-def _prominence(y: np.ndarray, i: int, limit: int = 600) -> float:
-    """近似 prominence：从峰向两侧走，直到遇到更高的点，取两侧最低谷的较大者。"""
-    hi = y[i]
-    left_min = hi
-    j, steps = i - 1, 0
-    while j >= 0 and steps < limit:
-        v = y[j]
-        if v > hi:
-            break
-        if v < left_min:
-            left_min = v
-        j -= 1
-        steps += 1
-    right_min = hi
-    j, steps = i + 1, 0
-    n = y.size
-    while j < n and steps < limit:
-        v = y[j]
-        if v > hi:
-            break
-        if v < right_min:
-            right_min = v
-        j += 1
-        steps += 1
-    return float(hi - max(left_min, right_min))
 
 
 def robust_sigma(y: np.ndarray) -> float:
@@ -477,7 +439,6 @@ def _rise_smooth_width(t: np.ndarray, y: np.ndarray) -> int:
 
 
 def find_peaks(t: np.ndarray, temp: np.ndarray, count: int,
-               pulse_width_s: float = 0.0,
                max_points: int = 20000,
                min_height_ratio: float = 0.30,
                noise_sigmas: float = 4.0,
@@ -631,12 +592,6 @@ def find_peaks(t: np.ndarray, temp: np.ndarray, count: int,
 # 分析与截取
 # --------------------------------------------------------------------------
 
-def _sub(i: int) -> str:
-    """下标数字（1→₁），用于 AM₁ / M₁M₂ 这类标注。"""
-    table = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
-    return str(i).translate(table)
-
-
 def analyze(t: np.ndarray, temp: np.ndarray,
             cfg: ExperimentConfig) -> AnalysisResult:
     """对一段实验数据做峰值识别 + 智能截取。
@@ -721,7 +676,7 @@ def analyze(t: np.ndarray, temp: np.ndarray,
     #     峰点值必然小于窗口最大值，正常峰同样全挂；
     #   * "最低点是否在最高点之后"——末段衰减到接近起始温度时最低点常落在最后。
     count = max(1, int(cfg.pulse_count))
-    peaks = find_peaks(t, temp, count, pulse_width_s=cfg.pulse_width_s)
+    peaks = find_peaks(t, temp, count)
 
     if sm.size > 10:
         head = sm[: max(10, sm.size // 10)]
@@ -810,7 +765,13 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
 
     ``thermal`` 是 :class:`lfa.theory.ThermalResult`；为 None 时跳过
     热物性一节（老结果、或模型所需输入不全时）。
+
+    ``unit`` 决定**绝对温度**怎么写（K / °C）。早期版本收了这个参数却没用，
+    结果是界面选了 K、导出的结论里仍写 °C——两处对不上，属于真实缺陷。
+    温升幅度 Δθ 是温差，两种单位下数值相同，不换算。
     """
+    usym = "K" if unit == "K" else "°C"
+    t_off = 273.15 if unit == "K" else 0.0
 
     def fmt_t(x: float) -> str:
         return f"{x:.4f} s"
@@ -869,9 +830,10 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
     ]
 
     if res.ok and res.peaks:
-        lines += ["", "### 峰点", "", "| 峰 | 时刻 | 温度 |", "| --- | --- | --- |"]
+        lines += ["", "### 峰点", "",
+                  f"| 峰 | 时刻 | 温度 |", "| --- | --- | --- |"]
         for i, p in enumerate(res.peaks, 1):
-            lines.append(f"| M{_sub(i)} | {fmt_t(p.t)} | {p.temp_c:.2f} °C |")
+            lines.append(f"| M{_sub(i)} | {fmt_t(p.t)} | {p.temp_c + t_off:.2f} {usym} |")
 
         lines += ["", "### 标注区间", "",
                   "| 区间 | 起点 | 终点 | 时长 |", "| --- | --- | --- | --- |"]
@@ -906,7 +868,7 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
                      "测温对准与平均时间设置后重测。")
 
     if thermal is not None:
-        lines += _thermal_markdown(thermal)
+        lines += _thermal_markdown(thermal, unit)
     else:
         lines += [
             "",
@@ -917,8 +879,10 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
     return "\n".join(lines)
 
 
-def _thermal_markdown(th) -> list[str]:
+def _thermal_markdown(th, unit: str = "C") -> list[str]:
     """热物性一节。公式、数值、诊断都写进去，单独看这个 md 也能复现。"""
+    usym = "K" if unit == "K" else "°C"
+    t_off = 273.15 if unit == "K" else 0.0
     if not th.ok:
         return ["", "## 热物性", "", f"> ⚠ 未能计算：{th.reason}"]
 
@@ -953,7 +917,7 @@ def _thermal_markdown(th) -> list[str]:
             f"{th.t_plateau[1]:.2f} s（α 因此 ±"
             f"{th.alpha_plateau_err * 1e6:.3f} mm²/s） |")
     out += [
-        f"| 冷态基线 | {th.baseline_c:.3f} °C |",
+        f"| 冷态基线 | {th.baseline_c + t_off:.3f} {usym} |",
         f"| 单位厚度功率 P | {th.P_w_m:,.1f} W/m |",
         f"| 形状因子 G | {th.G:.4f} |",
     ]

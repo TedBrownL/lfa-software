@@ -35,9 +35,42 @@ def load_rgb(path):
     return np.ascontiguousarray(arr[:, :, ::-1].copy())
 
 
+def _render_sample() -> str:
+    """没有给路径时自己生成一张（打进临时目录，不污染 data/）。
+
+    早先默认读 ``data/_vizcheck.png``，而那个文件从来没有任何脚本产出过，
+    于是这条自检永远是 FAIL。自检脚本不该依赖一个没人写的中间文件。
+    """
+    import tempfile
+
+    from lfa import experiment as ex
+    from lfa.experiment import ExperimentConfig
+    from lfa.result_export import _render_png
+
+    fs = 6500.0
+    t = np.arange(int(10 * fs)) / fs - 0.5
+    y = np.full(t.size, 25.0)
+    for k in range(2):
+        t0 = 2.0 + k * 2.5
+        m = t >= t0
+        y[m] += 1.8 * np.exp(-(t[m] - t0) / 0.6)
+    y = y + np.random.default_rng(3).normal(0, 0.05, t.size)
+    cfg = ExperimentConfig(pulse_count=2, pulse_width_s=0.1, material="不锈钢")
+    res = ex.analyze(t, y, cfg)
+    if res.window is not None:
+        keep = (t >= res.window[0]) & (t <= res.window[1])
+        t, y = t[keep], y[keep]
+    out = os.path.join(tempfile.gettempdir(), "lfa_check_png.png")
+    with open(out, "wb") as fh:
+        fh.write(_render_png(t, y, res, "C", 0.5, cfg))
+    return out
+
+
 def main() -> int:
-    path = sys.argv[1] if len(sys.argv) > 1 else "data/_vizcheck.png"
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    path = args[0] if args else _render_sample()
     expect_marks = "--no-peaks" not in sys.argv
+    print(f"检查 {path}")
     a = load_rgb(path)
     h, w, _ = a.shape
     print(f"尺寸 {w}x{h}")

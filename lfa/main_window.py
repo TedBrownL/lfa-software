@@ -14,7 +14,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
     QSizePolicy, QSpinBox, QStatusBar, QVBoxLayout, QWidget,
 )
 
@@ -29,6 +29,7 @@ from .plot import LivePlot
 from .store import TraceStore
 from .timebase import NS, TimeBase, format_wall
 from .trigger import SolenoidLink
+from .units import KELVIN_OFFSET, unit_symbol
 
 
 SPAN_CHOICES = [("10 s", 10.0), ("30 s", 30.0), ("60 s", 60.0),
@@ -690,8 +691,16 @@ class MainWindow(QMainWindow):
                 "已写入设备：平均 1 ms，保持已关闭（已回读确认）")
 
     def _sync_avg_spinbox(self) -> None:
-        """把数字框同步成设备的真实值（blockSignals 防误触发写设备）。"""
-        avg = getattr(self, "_signal_state", (None,))[0]
+        """把数字框同步成设备的真实值（blockSignals 防误触发写设备）。
+
+        ``_signal_state`` 在"没插 USB / 设备无响应"时是 ``None``（见
+        :meth:`refresh_device_settings`），所以这里不能直接下标——那样
+        拔掉设备后点一下「应用平均时间」就会抛 ``TypeError``（实测必现）。
+        """
+        state = getattr(self, "_signal_state", None)
+        if not state:
+            return
+        avg = state[0]
         if avg is None:
             return
         blocked = self.sp_avg.blockSignals(True)
@@ -1169,8 +1178,8 @@ class MainWindow(QMainWindow):
         self.lbl_clock.setText(format_wall(now))
         if len(self.store):
             t = float(self.store.temp_all[-1])
-            unit = "K" if self.current_unit == "K" else "°C"
-            v = t + 273.15 if self.current_unit == "K" else t
+            unit = unit_symbol(self.current_unit)
+            v = t + KELVIN_OFFSET if self.current_unit == "K" else t
             self.lbl_temp.setText(f"{v:.1f} {unit}")
             self.lbl_count.setText(f"{len(self.store):,}")
             # 只在真正采集中刷新这段文字：结束/开火阶段有自己的提示，

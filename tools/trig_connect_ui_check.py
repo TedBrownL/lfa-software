@@ -43,7 +43,8 @@ if idx < 0:
     for i in range(win.cb_trig_port.count()):
         print("   ", i, win.cb_trig_port.itemData(i), win.cb_trig_port.itemText(i))
     win.close()
-    raise SystemExit(1)
+    print(f"\nSKIP 没有 {PORT}：需插入 UNO 开发板才能跑这一项")
+    raise SystemExit(2)
 win.cb_trig_port.setCurrentIndex(idx)
 
 print("\n点击「连接电磁铁」…")

@@ -45,8 +45,6 @@ BOARD_WRAP_US = 1 << 32          # UNO micros() 是 uint32，约 71 分钟回绕
 DEFAULT_BAUD = 115200
 #: 固件默认的脉宽上限（ms），连上后会从 ID 回复里读到真实值
 DEFAULT_MAX_ON_MS = 3000
-#: 单次脉宽超过这个值就提醒：推拉电磁铁是短时工作制，长时间通电会烫线圈
-HOT_WARN_MS = 1000
 
 
 class TriggerError(RuntimeError):

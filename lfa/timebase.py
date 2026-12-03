@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 NS = 1_000_000_000
 
@@ -106,7 +106,3 @@ def format_wall(wall_ns: int, with_date: bool = False) -> str:
 def format_wall_iso(wall_ns: int) -> str:
     """CSV 用：带日期的毫秒级时间戳 'YYYY-MM-DD HH:MM:SS.mmm'。"""
     return format_wall(wall_ns, with_date=True)
-
-
-def wall_to_epoch_seconds(wall_ns: int) -> float:
-    return wall_ns / NS

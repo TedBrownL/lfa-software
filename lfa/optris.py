@@ -17,9 +17,6 @@ from dataclasses import dataclass
 
 # 常用命令字（十进制见协议文档 1 Basic Functions）
 CMD_TEMP_PROCESS = b"\x01"   # 物体温度（Process），最常用
-CMD_TEMP_INTERNAL = b"\x02"  # 内部/传感头温度
-CMD_TEMP_BOX = b"\x03"       # Box 温度
-CMD_TEMP_AVG = b"\x0A"       # 平均后温度
 
 
 def checksum(payload: bytes) -> bytes:
@@ -110,6 +107,7 @@ class OptrisCT4M:
         return self._request(CMD_TEMP_PROCESS, 2)
 
     def read_temperature(self) -> float | None:
+        """单次读物体温度（°C）。供脚本/交互使用，高频采集走 word 版。"""
         raw = self.read_temperature_word()
         if len(raw) != 2:
             self._short_reply_streak()

@@ -21,11 +21,11 @@ import time
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from .store import TraceStore, envelope
 from .timebase import NS
+from .units import KELVIN_OFFSET, axis_label
 
 
 class WallClockAxis(pg.AxisItem):
@@ -112,7 +112,7 @@ class LivePlot(QWidget):
         # 是界面不流畅的主因。横轴已是绝对时间刻度、纵轴只有温度，
         # 无需网格定位读数。
         self.plot.showGrid(x=False, y=False)
-        self.plot.setLabel("left", "温度 / °C")
+        self.plot.setLabel("left", axis_label("C"))
         self.plot.setLabel("bottom", "时间（墙钟）")
         self.plot.getPlotItem().setDownsampling(auto=False)  # 自己做包络抽稀
 
@@ -181,8 +181,7 @@ class LivePlot(QWidget):
     def set_temp_unit(self, unit: str) -> None:
         """切换纵轴显示单位（"C" / "K"）。数据本身不变。"""
         self.temp_unit = "K" if unit == "K" else "C"
-        self.plot.setLabel("left", "温度 / K" if self.temp_unit == "K"
-                           else "温度 / °C")
+        self.plot.setLabel("left", axis_label(self.temp_unit))
         self.view_changed.emit()
 
     def resume_follow(self) -> None:
@@ -261,7 +260,7 @@ class LivePlot(QWidget):
         width = max(int(vb.width()), 200)
         xs, ys = envelope(xs, ys, width * 2)
         if self.temp_unit == "K":
-            ys = ys + 273.15
+            ys = ys + KELVIN_OFFSET
         self._curve.setData(xs, ys, connect="finite")
 
         # ---- 第三步：纵轴 ----

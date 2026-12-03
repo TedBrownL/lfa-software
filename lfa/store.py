@@ -96,24 +96,6 @@ class TraceStore:
         """相对会话起点的秒数（x 轴内部单位，增量维护，O(1) 取用）。"""
         return self._rel[: self._rel_n]
 
-    def window(self, x_end: float, span_s: float | None) -> tuple[np.ndarray, np.ndarray]:
-        """返回可见窗口内的 (x, y)，span_s=None 表示全览。"""
-        if self._n == 0:
-            return np.empty(0), np.empty(0)
-        x = self.relative_seconds()
-        i0 = 0 if span_s is None else int(np.searchsorted(x, x_end - span_s, "left"))
-        return x[i0:], self._temp[: self._n][i0:]
-
-    def stats_window(self, last_seconds: float = 10.0) -> tuple[float, float, float]:
-        """最近一段的 (min, max, mean)，用于纵轴自动缩放。"""
-        if self._n == 0:
-            return (0.0, 1.0, 0.0)
-        x = self.relative_seconds()
-        i0 = int(np.searchsorted(x, x[-1] - last_seconds, "left"))
-        seg = self._temp[i0: self._n]
-        return (float(seg.min()), float(seg.max()), float(seg.mean()))
-
-
 def _grown(arr: np.ndarray, cap: int) -> np.ndarray:
     out = np.empty(cap, dtype=arr.dtype)
     out[: arr.size] = arr

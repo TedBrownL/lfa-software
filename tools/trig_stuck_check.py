@@ -67,12 +67,16 @@ check("重试" in win.btn_trig_connect.text(), "按钮变成重试",
       win.btn_trig_connect.text())
 
 # 点一下重试：必须真的能重新发起（busy 被清掉、状态回 disconnected 再连）
-before_busy = win.trig.busy
-win.trig.busy = True          # 模拟僵尸线程仍占着
-win._on_trig_connect()
-check(win.trig.state != "connecting" or win.trig.busy,
-      "重试路径把旧连接清掉了",
-      f"state={win.trig.state} busy={win.trig.busy}")
+# 注意：没插 UNO 时下拉框为空，_on_trig_connect 会弹模态框 QMessageBox，
+# offscreen 下没人点确定 → 进程永久挂住。所以先确认有端口，没有就跳过这一段。
+if win.cb_trig_port.currentData():
+    win.trig.busy = True          # 模拟僵尸线程仍占着
+    win._on_trig_connect()
+    check(win.trig.state != "connecting" or win.trig.busy,
+          "重试路径把旧连接清掉了",
+          f"state={win.trig.state} busy={win.trig.busy}")
+else:
+    print("  SKIP  重试路径（本机没有串口，会弹模态框）")
 
 win.trig.close()
 pump(0.2)

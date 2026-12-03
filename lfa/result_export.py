@@ -18,7 +18,6 @@ from __future__ import annotations
 import csv
 import io
 import os
-import tempfile
 import zipfile
 
 import numpy as np
@@ -75,10 +74,11 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     from matplotlib.ticker import ScalarFormatter
 
     from .store import envelope
+    from .units import KELVIN_OFFSET, unit_symbol
 
     y = ex.smooth_series(temp_c, smooth_level)
-    y_disp = y + 273.15 if unit == "K" else y
-    unit_sym = "K" if unit == "K" else "°C"
+    y_disp = y + KELVIN_OFFSET if unit == "K" else y
+    unit_sym = unit_symbol(unit)
 
     # 中文字体：Windows 自带微软雅黑，缺失时依次退到黑体/宋体
     matplotlib.rcParams["font.sans-serif"] = [
@@ -106,7 +106,7 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
                             thermal.fit.amp, thermal.fit.t_rise)
                   + thermal.baseline_c)
         if unit == "K":
-            yy_fit = yy_fit + 273.15
+            yy_fit = yy_fit + KELVIN_OFFSET
         ax.plot(tt_fit, yy_fit, color="#1f6feb", linewidth=1.4,
                 linestyle=(0, (6, 4)), label="二维线源模型拟合")
 
@@ -329,10 +329,6 @@ def export_result(zip_path: str, cfg: ExperimentConfig, res: AnalysisResult,
         z.writestr(f"{folder}/curve.png", png)
         z.writestr(f"{folder}/实验结论.md", md_text.encode("utf-8"))
     return zip_path
-
-
-def _sub(i: int) -> str:
-    return str(i).translate(str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉"))
 
 
 def _label_tex(label: str) -> str:

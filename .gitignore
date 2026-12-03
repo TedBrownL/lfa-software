@@ -24,3 +24,9 @@ solenoid/firmware/_build/
 Thumbs.db
 desktop.ini
 *.log
+
+# ---- LaTeX 中间产物（保留 .tex 与 .pdf）----
+docs/midterm/*.aux
+docs/midterm/*.log
+docs/midterm/*.out
+docs/midterm/*.toc

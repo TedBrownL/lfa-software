@@ -70,13 +70,3 @@ def export_csv(path: str, store: TraceStore, meta: ExportMeta) -> int:
 def _wall_str(wall_ns: int) -> str:
     """'YYYY-MM-DD HH:MM:SS.mmm'，直接给 Excel/Origin 用。"""
     return format_wall_iso(wall_ns)
-
-
-def as_arrays(store: TraceStore) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """供后续分析模块直接取 (t_rel_s, t_perf_ns, temp_c)。"""
-    t_perf = store.t_perf_all.copy()
-    temp = store.temp_all.astype(np.float64)
-    if t_perf.size == 0:
-        return np.empty(0), t_perf, temp
-    rel = (t_perf - t_perf[0]) / NS
-    return rel, t_perf, temp

@@ -1,0 +1,580 @@
+% !TeX program = xelatex
+% 物理创新能力提升实验 II · 中期进展报告
+% 编译：cd docs/midterm && xelatex midterm_report.tex （跑两遍解析交叉引用）
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage[margin=2.4cm,top=2.2cm,bottom=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{tcolorbox}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+\usepackage{pdflscape}
+
+\definecolor{accent}{HTML}{1F6FEB}
+\definecolor{warn}{HTML}{B45309}
+\definecolor{ok}{HTML}{1A7F37}
+
+\captionsetup{font=small,labelsep=quad}
+\captionsetup[table]{skip=4pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small 激光闪射法变温导热系数测量}
+\fancyhead[R]{\small 中期进展报告}
+\fancyfoot[C]{\small \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\setlist[itemize]{leftmargin=1.6em,itemsep=2pt,topsep=4pt}
+\setlist[enumerate]{leftmargin=1.8em,itemsep=2pt,topsep=4pt}
+
+\newtcolorbox{keybox}[1][]{colback=accent!4,colframe=accent!55,
+  boxrule=0.5pt,arc=2pt,left=8pt,right=8pt,top=6pt,bottom=6pt,
+  fonttitle=\bfseries\small, #1}
+
+\newcommand{\unit}[1]{\,\mathrm{#1}}
+
+\title{\vspace{-1.2cm}\textbf{激光闪射法测量变温导热系数\\[2pt]
+\large 中期进展报告}}
+\author{物理创新能力提升实验 II}
+\date{2026 年 12 月}
+
+\begin{document}
+\maketitle
+
+\vspace{-1.0cm}
+\begin{keybox}[title={本阶段一句话概括}]
+完成了从「激光脉冲—温度采集—热物性反演」全链路的自研测量软件，
+时间零点精度 $\pm0.05\unit{ms}$，温度采样 6.5\,kHz，单次实验可自动给出
+热扩散系数 $\alpha$ 与导热系数 $k$。软件有 33 项自动化回归测试（31 项离线全过，2 项需真机时明确报 SKIP）；
+真实样品已跑通完整流程，但 $\alpha$ 的绝对值仍受模型假设限制，
+目前只能作量级估计——这是下一阶段的主攻方向。
+\end{keybox}
+
+\setcounter{tocdepth}{1}
+\tableofcontents
+\vspace{0.4cm}
+%==========================================================================
+\section{课题背景与目标}
+
+\subsection{要测什么}
+
+导热系数 $k$ 是表征材料导热能力的核心参数，且随温度变化。工程上
+（热设计、服役安全评估）需要的是\textbf{变温}曲线 $k(T)$，而不是室温下的单点值。
+激光闪射法（Laser Flash Analysis, LFA）是测量热扩散系数 $\alpha$ 的标准方法，
+再结合比热容 $c_p$ 与密度 $\rho$ 得到
+\begin{equation}
+k = \alpha\,\rho\,c_p .
+\label{eq:k}
+\end{equation}
+因此课题的核心是：\textbf{把 $\alpha$ 测准}，并在不同温度点上重复测量。
+
+\subsection{常规 LFA 与本课题的差异}
+
+商用 LFA 用一根几十微秒的激光脉冲照射样品正面，用红外探测器记录背面温升，
+从温升曲线上升沿取半升温时间 $t_{1/2}$ 代入 Parker 公式。本课题有两处不同：
+
+\begin{enumerate}
+  \item \textbf{光源是连续激光，脉冲靠机械遮挡产生。}
+        课题现有光源为 1064\,nm 连续激光器（MIL-V-1064），无法直接电调制出
+        短脉冲。改用「挡片周期性遮挡光路」制造脉冲，由推拉电磁铁驱动，
+        由单片机经继电器控制。代价是脉宽被限制在百毫秒量级（而非微秒），
+        且开光/关光存在机械过渡。
+  \item \textbf{测温在正面同侧进行。} 红外测温仪（Optris CT4ML）从正面、
+        距光斑中心 $r$ 处读取温度，属于「同侧偏心测温」。这与标准 LFA 的
+        背面测温不同，对应的物理模型是二维线源模型（见 \S\ref{sec:model}），
+        而非 Parker 的一维模型。
+\end{enumerate}
+
+\subsection{本阶段目标}
+
+\begin{itemize}
+  \item 自研一套专用测量软件，替代「测温仪厂家软件 + 手工对时」的临时方案；
+  \item 解决\textbf{时间零点}与\textbf{温度曲线}的对齐——这是同侧偏心测温
+        能否成立的前提；
+  \item 打通「一次点击完成一次完整实验」的闭环，并给出 $\alpha$、$k$；
+  \item 为后续变温测量预留结构（温度控制、多温度点自动循环）。
+\end{itemize}
+
+%==========================================================================
+\section{系统总体方案}
+
+系统由四类部件构成，按信号性质分为\textbf{光路}（红）、\textbf{控制}（蓝）、
+\textbf{数据}（绿）、\textbf{机械}（灰）四组，如图 \ref{fig:system} 所示。
+
+
+\subsection{硬件清单与实测参数}
+
+\begin{table}[htbp]
+  \centering
+  \caption{主要硬件与实测接口参数}
+  \label{tab:hardware}
+  \footnotesize
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    部件 & 型号 & 接口 & 实测关键参数 \\
+    \midrule
+    激光器 & MIL-V-1064（CW, 1064\,nm） & 手动/外部 & 标称 10\,W \\
+    红外测温仪 & Optris CT4ML & USB 虚拟串口 COM10 &
+      6.5\,kHz，量化 0.1\,\textdegree C \\
+    主控板 & Arduino UNO R3 & USB 虚拟串口 COM9 &
+      板载 \texttt{micros()}，$\pm4\unit{\mu s}$ \\
+    继电器模块 & 光耦隔离，低电平吸合 & D7 & 吸合延迟数毫秒 \\
+    执行器 & 推拉电磁铁 & 继电器 COM/NO & 行程用于带动挡片 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{软件架构}
+
+软件为 Python + PySide6 桌面程序，按职责分层，共约 6000 行：
+
+\begin{table}[htbp]
+  \centering
+  \caption{软件模块划分}
+  \label{tab:modules}
+  \small
+  \begin{tabular}{@{}llr@{}}
+    \toprule
+    模块 & 职责 & 行数 \\
+    \midrule
+    \texttt{optris.py} & 测温仪串口协议（命令字、校验和、Burst 模式） & 185 \\
+    \texttt{acq\_process.py} & 独立采集进程：轮询、打时间戳、打包 & 150 \\
+    \texttt{acquisition.py} & 采集进程的管理与数据通道 & 284 \\
+    \texttt{timebase.py} & 单调时钟 $\leftrightarrow$ 墙钟锚定、刻度格式化 & 108 \\
+    \texttt{trigger.py} & 电磁铁链路：握手、校准、开火、看门狗 & 552 \\
+    \texttt{store.py} & 环形缓冲与抽稀（min/max 包络） & 151 \\
+    \texttt{plot.py} & 实时曲线绘制 & 300 \\
+    \texttt{experiment.py} & 峰值识别、4:1 截取、结论生成 & 1011 \\
+    \texttt{theory.py} & 二维线源模型、$\alpha$/$k$ 反演、曲线拟合 & 850 \\
+    \texttt{result\_window.py} & 实验结果界面与标注 & 587 \\
+    \texttt{result\_export.py} & 打包导出（CSV/JSON/PNG/MD） & 379 \\
+    \texttt{main\_window.py} & 主界面与实验状态机 & 1281 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+两个关键的结构性决定：
+
+\begin{itemize}
+  \item \textbf{采集在独立进程中}，不在 GUI 线程。早期版本采集在 GUI 进程内，
+        界面重绘会抢 CPU，采样率从 6.6\,kHz 掉到 4.5\,kHz。拆进程后
+        采集进程只做「读串口—打时间戳—写缓冲」，不受界面负载影响。
+  \item \textbf{计算与界面分离}。\texttt{experiment.py}、\texttt{theory.py}
+        不依赖 Qt，可脱离界面直接跑测试，这也是 33 项回归测试能覆盖
+        核心算法的原因。
+\end{itemize}
+
+%==========================================================================
+\section{关键技术问题与解决}
+
+\subsection{时间零点：为什么不能取「按下按钮的时刻」}
+\label{sec:zero}
+
+同侧偏心测温要求把温度曲线的横轴与「光真正到达样品的时刻」对齐。
+最直觉的做法是把上位机发出开火命令的时刻记为 $t=0$，但这条链路上有
+两段不可忽略的延迟：
+
+\begin{enumerate}
+  \item USB 虚拟串口的传输延迟（含驱动缓冲），本机实测 \textbf{5.0--5.4\,ms}；
+  \item 继电器吸合与电磁铁动作的机械延迟，数毫秒量级。
+\end{enumerate}
+
+脉冲本身只有 100\,ms，5\,ms 相当于 5\% 的系统性偏移，而且\textbf{事后无法察觉}
+（不会表现为任何异常，只会让 $\alpha$ 系统性偏小）。
+
+解决办法是把时间戳下沉到固件：UNO 在\textbf{真正给继电器上电的那一刻}
+记录板载 \texttt{micros()}，并把这个值随应答一起回传。上位机通过
+往返校准把它换算到 PC 的单调时钟上：
+\begin{equation}
+t_{\text{zero}}^{\text{PC}} = t_{\text{board}}\cdot 1000 + \Bigl(t_{\text{recv}}
+- t_{\text{board}}\cdot 1000 - \tfrac{\text{RTT}}{2}\Bigr) ,
+\end{equation}
+括号内即偏移量，用 7 次 PING 往返取中位数。不确定度取各次偏移的
+中位绝对偏差（MAD），实测 \textbf{$\pm0.05\unit{ms}$}——比 USB 延迟小两个数量级。
+图 \ref{fig:timeline} 给出完整链路。
+
+
+还需要处理一个工程细节：板载 \texttt{micros()} 是 32 位、约 71 分钟回绕一次。
+软件用「参考点 + 增量」把它展开成单调微秒，避免长时间运行后时间戳跳变。
+
+\subsection{温度采集}
+
+测温仪协议为「命令—应答」式：主站发 \texttt{0x01}，设备回 2 字节，
+$T = (b_1\cdot256 + b_2 - 1000)/10$。实测单次往返 150\,$\mu$s，
+轮询采样率 6.5--6.7\,kHz。三个踩过的坑：
+
+\begin{itemize}
+  \item \textbf{时间戳要打在请求发出前}，并减去半往返时延（74\,$\mu$s）
+        作为物理采样时刻的估计；
+  \item \textbf{预分配缓冲的视图不能跨线程传递}。优化时曾把 numpy 缓冲的
+        视图直接发给 GUI，信号是排队投递的，主线程读到时已被下一批覆盖，
+        数据被静默污染。改为在发送前 \texttt{copy()}，并加了针对性回归测试；
+  \item \textbf{测温仪内部刷新远慢于轮询速率}。静止物体在 2\,s 内读数只变
+        5 次（0.1\,\textdegree C 量化），所以 6.5\,kHz 的「采样率」不等于
+        「独立信息率」，曲线上的高频抖动主要是量化噪声而非真实温度起伏。
+        这一点直接影响后面「温升是否显著」的判据设计。
+\end{itemize}
+
+\subsection{遮挡过渡：一个先被算错、后被纠正的结论}
+\label{sec:shutter}
+
+挡片不是瞬时开关，会经历「刚好挡住半个光斑」的过渡。最初的估算用了
+非对称功率曲线（开光有斜坡、关光瞬时），得出「50\,ms 过渡使峰高只剩 0.81」。
+\textbf{这个结论是错的}：那个功率曲线的面积是 $t_0 - t_r/2$，所谓「峰高损失」
+恰好就是面积比，与传热无关。
+
+挡片是同一块板、同一行程来回走，开与关对称、能量守恒。按对称模型重算，
+结论要乐观得多：
+
+\begin{table}[htbp]
+  \centering
+  \caption{遮挡过渡对反演结果的影响（$t_r = 50\unit{ms}$）}
+  \label{tab:shutter}
+  \small
+  \begin{tabular}{@{}cccccc@{}}
+    \toprule
+    $r$ / mm & $A=r^2/4\alpha$ / s & $t_r/A$ & 峰时刻偏移 & 峰高比 & $\alpha$ 偏差 \\
+    \midrule
+    9.5 & 5.641 & 0.89\% & $+0.44\%$ & 1.0000 & $-0.44\%$ \\
+    5.0 & 1.563 & 3.20\% & $+1.57\%$ & 1.0000 & $-1.57\%$ \\
+    2.0 & 0.250 & 20.0\%  & $+8.70\%$ & 0.9983 & $-8.70\%$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+即：本实验工况下过渡可以忽略。它只在 $t_r$ 与特征时间 $A$ 可比时才要紧，
+且主要作用是\textbf{推后峰时刻、使 $\alpha$ 偏低}。不过这一项仍以
+\texttt{shutter\_rise\_ms} 参数形式接入了模型——小半径工况下 8.7\% 的偏差
+不能不管。
+
+\subsection{热物性反演：二维线源模型}
+\label{sec:model}
+
+同侧偏心测温对应「无限大平面 + 中心点源 + 有限脉宽」模型：功率 $P$（按单位
+厚度计，W/m）从 $t=0$ 加热到 $t=t_0$ 后停止，距中心 $r$ 处的温升为
+\begin{equation}
+\Delta\theta(r,t) = \frac{P}{4\pi k}\Bigl[
+E_1\!\Bigl(\frac{r^2}{4\alpha t}\Bigr)
+- E_1\!\Bigl(\frac{r^2}{4\alpha (t-t_0)}\Bigr)\Theta(t-t_0)\Bigr] ,
+\label{eq:model}
+\end{equation}
+其中 $E_1$ 为指数积分函数，$\Theta$ 为阶跃函数。
+
+峰时刻满足 $\partial\Delta\theta/\partial t = 0$，是关于 $t$ 的超越方程，
+没有初等闭式解。但\textbf{反解 $\alpha$ 有闭式}：令 $u = t_0/t_{\text{peak}}$，
+\begin{equation}
+A = t_{\text{peak}}\,(1-u)\,\frac{-\ln(1-u)}{u},\qquad
+\alpha = \frac{r^2}{4A} .
+\label{eq:alpha}
+\end{equation}
+（$u$ 小时用 \texttt{log1p} 保精度。）由此
+\begin{equation}
+k = \frac{P\,G}{4\pi\,\Delta\theta_{\text{peak}}},\qquad
+G = E_1\!\Bigl(\tfrac{A}{t_{\text{peak}}}\Bigr)
+  - E_1\!\Bigl(\tfrac{A}{t_{\text{peak}}-t_0}\Bigr) .
+\label{eq:k2}
+\end{equation}
+
+\textbf{这条路径的价值在于 $\alpha$ 只依赖 $t_{\text{peak}}$、$t_0$、$r$，
+不需要功率、吸收率}——后两者恰恰是最难标定的量。$\alpha$ 因此比 $k$ 鲁棒得多。
+
+公式本身做了三重校验：
+
+\begin{table}[htbp]
+  \centering
+  \caption{模型公式校验}
+  \label{tab:formula}
+  \small
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    检验项 & 结果 & 判定 \\
+    \midrule
+    闭式峰时刻 vs 直接数值积分热方程求极大 & 6.300267\,s vs 6.300233\,s & 差 0.034\,ms \\
+    由 $t_{\text{peak}}$ 反解 $\alpha$ 回到原值 & 相对误差 $3.4\times10^{-21}$ ppm & 精确 \\
+    由峰幅反解 $k$ & 16.0000（真值 16.0） & 精确 \\
+    条件数检查（三种工况） & $A/t_{\text{peak}} = 0.980\sim0.998$ & 良好 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+图 \ref{fig:geometry} 给出几何关系与曲线特征。
+
+
+\subsection{「必须拒绝而不是给个数」的三条判据}
+
+模型能算不等于算出的数有意义。软件在三种情况下明确拒绝输出 $\alpha$/$k$，
+并给出可操作的原因——这比给一个「看起来能交差」的数更重要：
+
+\begin{enumerate}
+  \item \textbf{峰温升与噪声不可分}（$t_{\text{peak}}/t_0 < 1.5$）：$u\to1$ 时
+        $(1-u)(-\ln(1-u))\to0$，$\alpha$ 发散。实测见过 929\,mm$^2$/s
+        （比金刚石还高），那是峰贴着脉宽末尾造成的。
+  \item \textbf{峰温升不足}：峰温升必须显著高于噪声。判据经一次重要修正，
+        见 \S\ref{sec:noise}。
+  \item \textbf{$\alpha$ 超出物理上限}（$>1.5\times10^{-3}\unit{m^2/s}$）：
+        超过已知最高值（金刚石约 $1.2\times10^{-3}$）只能是反解失效。
+\end{enumerate}
+
+\subsection{温升判据的修正：一次真实的误杀}
+\label{sec:noise}
+
+早期判据用「整段数据的极差」衡量温升：
+$\text{rise} = p_{99.5}(\text{sm}) - p_{0.5}(\text{sm})$。这在长时程数据上
+是错的——16\,s 里每秒约 0.01\,\textdegree C 的缓慢热漂移会累积成
+0.2--0.7\,\textdegree C 的假抬升，只能靠很高的绝对阈值（0.5\,\textdegree C）
+挡住，于是真实的 0.32\,\textdegree C 温升被一并误杀。
+
+正确的量是\textbf{零点前基线中位数 → 零点后峰值}：漂移同时抬高参照与峰值，
+在这个差里被抵消。阈值也不是估的，而是在 13 份真机数据的平稳段随机放置
+零点 780 次，模拟「确实没有温升」的零假设：
+
+\begin{table}[htbp]
+  \centering
+  \caption{零假设下「基线参照温升」的分布（780 次随机零点）}
+  \label{tab:null}
+  \small
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    统计量 & 中位 & $p_{95}$ & $p_{99}$ & 最大 \\
+    \midrule
+    rise / \textdegree C & 0.003 & 0.024 & 0.036 & \textbf{0.068} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+据此把绝对下限定为 0.10\,\textdegree C（零假设最大值的 1.5 倍），
+信噪比闸门定为 2.0。改后：铝样品 0.1\,s 的真实数据（峰温升 0.342\,\textdegree C，
+SNR 3.3）从「实验未开始」变为通过；而一份全程单调漂移、没有脉冲形态的数据
+（SNR 1.9）仍被正确拒绝。
+
+%==========================================================================
+\section{软件功能与验证}
+
+\subsection{界面与实验流程}
+
+主界面分三栏：左栏为设备与显示设置，中栏为实验配置，右侧为实时温升曲线
+（占窗口 60\% 以上）。一次实验的流程为：
+
+\begin{center}
+\texttt{idle} $\to$ \texttt{starting}（打开测温仪）$\to$ \texttt{arming}
+（预采集 600\,ms 基线）$\to$ \texttt{firing}（施加脉冲，等回报）
+$\to$ \texttt{running}（零点已锁定）$\to$ \texttt{finishing}
+\end{center}
+
+任何一步失败（脉冲被拒、无应答、8\,s 无数据）都中止并如实说明，
+\textbf{绝不产生假结果}。结束后自动弹出结果窗口，包含：
+
+\begin{itemize}
+  \item 4:1 规则自动截取的可读时间窗口（$AM{:}MB' = 4{:}1$，多脉冲逐个处理）；
+  \item 峰点标注（贴在平滑曲线上，横坐标与拟合峰一致）与区段时间横线；
+  \item 平滑度滑条（0 = 原始，1 = 最大平滑），标注不随平滑度改变；
+  \item 热物性组：$\alpha$、$k$ 及各项诊断（残差、峰时刻偏差、双 $\alpha$ 差异）；
+  \item 一键导出 zip：原始 CSV、配置 JSON、标注图像、结论 Markdown。
+\end{itemize}
+
+媒体单位支持 K / \textdegree C 双向切换，导出的图像与结论文件同步换算。
+
+\subsection{自动化回归测试}
+
+共 \textbf{33 项}回归测试，其中 \textbf{31 项}可在无硬件环境下运行（本轮全部通过），
+覆盖协议解析、时间基准、峰值识别、截取规则、标注排版、单位换算、导出内容一致性、
+界面冒烟等。另 2 项需真机的测试在检测不到串口时以退出码 2 明确报告「需硬件」，
+不伪装成通过。
+
+其中有几项是\textbf{像素级}检查，专门防排版回归：出图后用渲染器读取
+轴脊线与标注横线的实际像素位置，断言横线跨越轴宽的比例、以及与峰点标注的
+净空（当前实测 98.5\% 轴宽、140\,px 净空）。这类检查查出过两次真实缺陷：
+一次是测试自身取样边界写错（把下轴脊线当成第二条横线），一次是标注横线
+只覆盖了截取窗口的一半。
+
+\subsection{本阶段修复的代表性缺陷}
+
+\begin{table}[htbp]
+  \centering
+  \caption{本阶段修复的缺陷（按严重程度）}
+  \label{tab:bugs}
+  \small
+  \begin{tabular}{@{}p{5.2cm}p{8.6cm}@{}}
+    \toprule
+    缺陷 & 根因与修法 \\
+    \midrule
+    未插设备时点「应用平均时间」崩溃 & \texttt{getattr(...)[0]} 在设备状态为
+      \texttt{None} 时下标失败，抛 \texttt{TypeError}。改为先判空。 \\
+    选 K 单位导出仍写 \textdegree C & 结论生成函数收了 \texttt{unit} 参数却从未使用。
+      改为统一走单位换算模块。 \\
+    \texttt{readline()} 把半行当整行 & 串口返回被拆成两段时，
+      \texttt{DONE} 永远判不成立，实验报「未收到结束回报」。改为凑齐再解析。 \\
+    连接卡死后界面永久禁用 & 状态从 \texttt{connecting} 直接跳到 \texttt{ready}，
+      界面刷新分支漏了重新启用按钮。改为每个状态都重设按钮。 \\
+    实验结果与热物性判定不一致 & \texttt{analyze()} 说「未开始」，\texttt{analyze\_thermal()}
+      却给出数值。统一到同一套信噪比判据。 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+%==========================================================================
+\section{阶段性成果与真实数据}
+
+\subsection{已完成}
+
+\begin{itemize}
+  \item \textbf{时间零点}：$\pm0.05\unit{ms}$（板载时间戳 + 往返校准），
+        已替代「按按钮时刻」的 5\,ms 级误差方案；
+  \item \textbf{温度采集}：6.5\,kHz 稳定采样，独立进程，界面负载不影响采样率；
+  \item \textbf{全链路闭环}：一次点击完成「施加脉冲—采基线—记录温升—反演热物性—导出」；
+  \item \textbf{反演算法}：二维线源模型的 $\alpha$ 闭式反解、$k$ 反解、曲线拟合、
+        三条拒绝判据；
+  \item \textbf{工程化}：33 项回归测试、git 版本管理、完整项目日志（22 轮迭代）。
+\end{itemize}
+
+\subsection{真实实验数据}
+
+在铝样品上以不同脉宽跑通多次完整实验，结果见表 \ref{tab:real}。这一组数据
+说明了当前能力，也暴露了问题。
+
+\begin{table}[htbp]
+  \centering
+  \caption{铝样品实测（$r=9.5\unit{mm}$，$d=0.5\unit{mm}$，标称 10\,W）}
+  \label{tab:real}
+  \small
+  \begin{tabular}{@{}cccccl@{}}
+    \toprule
+    时间 & $t_0$ / s & 峰温升 / \textdegree C & SNR & $\alpha$ / (mm$^2$/s) & 备注 \\
+    \midrule
+    12-01 23:02 & 0.5 & 1.69 & — & 43.0 & 早期数据 \\
+    12-01 23:05 & 0.2 & 1.39 & — & 93.1 & 峰时/脉宽不足 \\
+    12-01 23:07 & 0.3 & 2.23 & — & — & 被拒绝（$t_{\text{peak}}/t_0<1.5$） \\
+    12-01 23:09 & 0.1 & 0.74 & — & 101.3 & 早期数据 \\
+    12-02 21:07 & 0.2 & 0.58 & — & 34.8 & \\
+    12-02 21:11 & 0.3 & 0.88 & — & 12.1 & $r=5\unit{mm}$ \\
+    12-02 21:16 & 0.3 & 0.84 & — & 31.5 & $r=10\unit{mm}$ \\
+    \midrule
+    \textbf{12-02 判据修正后} & 0.1 & \textbf{0.342} & \textbf{3.3} & \textbf{19.9} & 判据误杀修复的验证案例 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{必须诚实说明的三个问题}
+
+\begin{keybox}[title={问题一：$\alpha$ 的绝对值与文献值差距大}]
+铝的文献热扩散系数约为 70--100\,mm$^2$/s，而实测集中在 12--43\,mm$^2$/s，
+个别到 100\,mm$^2$/s。这一差距不是判据问题（判据放行的是真实信号），
+而是\textbf{模型参数问题}：激光实际功率可能远低于标称 10\,W、表面吸收率
+未标定、测温半径 $r$ 的几何含义（是光斑边缘还是视场中心）与实际不符、
+百毫秒脉宽下信噪比偏低。$k\propto1/d$、$k\propto P$，这两个参数错多少，
+$k$ 就错多少。
+\end{keybox}
+
+\begin{keybox}[title={问题二：模型与真实曲线形状有系统性偏差}]
+用二维线源模型拟合真实曲线，相对残差在 \textbf{8\%--14\%}，且表现为
+「上升段模型偏快、衰减段模型偏慢」。这来自无限大平面假设被违反：
+样品实际是直径约 25\,mm 的圆片，光斑有有限尺寸，还有散热与轴向导热。
+峰点能对上不代表模型对——某次不锈钢数据算出的 $\alpha$ 恰好落回文献值
+4\,mm$^2$/s，很可能只是巧合。
+\end{keybox}
+
+\begin{keybox}[title={问题三：续流二极管尚未加装}]
+电磁铁线圈为感性负载，断电瞬间的反电动势会通过继电器触点回灌。
+实测已出现「连续动作第 3 次打死串口」的现象。当前所有实验都在这个风险下
+进行，一次实验可能因端口失效而作废。这是硬件待办项，不是软件能兜住的。
+\end{keybox}
+
+%==========================================================================
+\section{时间线}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{2.6cm}p{11.6cm}@{}}
+\toprule
+时间 & 进展 \\
+\midrule
+2026-11-05 & 测温仪协议打通（COM10，6.65\,kHz），实时温度曲线软件 v0.1 \\
+2026-11-06--12 & 修乱码、修曲线左侧空白；采集移出 GUI 进程，解决采样率被界面拖慢 \\
+2026-11-19 & 信号发生器（SDG6000X-E）通信打通——随后发现它驱动不了该激光器 \\
+2026-11-25 & \textbf{方案转向}：激光侧改为机械遮挡；清理信号发生器相关脚手架 \\
+2026-11-25 & 实验配置栏、结果窗口、zip 导出、4:1 截取规则、标注横线 \\
+2026-11-26--29 & 电磁铁 + UNO + 继电器链路打通；定位并复现「连续动作打死串口」 \\
+2026-12-01 & \textbf{激光侧与测温侧集成}：时间零点改由固件给出（$\pm0.05\unit{ms}$） \\
+2026-12-01 & 二维线源模型落地，首次真机算出 $\alpha$ 与 $k$ \\
+2026-12-01 & 延长脉宽摆脱噪声；遮挡过渡建模（并纠正了一个算错的结论） \\
+2026-12-02 & 峰点标注贴线化、导出图重排；放宽温升判据（依零假设分布重定） \\
+2026-12-03 & 代码审计与剪枝、修 3 个失效自检脚本、新增 2 项回归；中期报告 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%==========================================================================
+\section{下一步计划}
+
+\begin{enumerate}
+  \item \textbf{标定激光实际功率与吸收率}（最高优先级）。$k$ 的绝对值完全受制于
+        这两个量。计划用已知热物性的标样（如不锈钢）反标定，或用功率计直接测。
+  \item \textbf{引入有限尺寸修正}。当前 8--14\% 的系统性残差来自无限大平面假设。
+        计划加轴对称有限半径的数值解，或用「有效 $r$」的经验修正。
+  \item \textbf{提高单次实验信噪比}。延长脉宽与多脉冲平均两条路：前者已验证
+        0.5\,s 脉宽把峰温升从 0.32 提到 1.06\,\textdegree C（SNR 3.3 $\to$ 10.1），
+        但要检查是否破坏无限大平面假设；后者需要脉冲间隔与热平衡时间匹配。
+  \item \textbf{加装续流二极管}，消除端口被打死的风险，然后做长时间重复性测试。
+  \item \textbf{变温测量}。软件需新增温度控制接口与「多温度点自动循环」，
+        这是课题名称里「变温」二字的要求。
+  \item \textbf{「分析」tab}。导入已导出的 zip 包，做多次实验的横向对比与
+        不确定度评估。
+\end{enumerate}
+
+\vspace{0.6cm}
+\begin{keybox}[title={对中期汇报的自我评价}]
+\textbf{做得成的部分}：测量链路本身是可靠的——时间对齐到 0.05\,ms、采样 6.5\,kHz、
+全流程自动化、33 项回归守住不退化。这套基础设施在后续修正模型时不用重做。
+
+\textbf{还没做成的部分}：$\alpha$ 的绝对值还不能作为结论使用，只能作量级参考。
+根因是模型假设与真实几何不匹配，加上功率/吸收率未标定。这是下一阶段
+必须解决的问题，也是本课题从「能跑」到「能测」的关键一步。
+\end{keybox}
+
+\appendix
+\section{实验装置设计图}
+\noindent\small 以下三张图为实验装置与工作原理的示意：图 \ref{fig:system} 给出系统构成与四类信号流，图 \ref{fig:timeline} 说明时间零点的来源，图 \ref{fig:geometry} 给出测温几何与曲线截取规则。三张图均以代码生成（\texttt{docs/figures/make\_figures.py}），排版经自动化检查确认无文字重叠。
+\clearpage
+
+\begin{landscape}
+\begin{figure}[p]
+  \centering
+  \includegraphics[width=0.98\linewidth]{../figures/fig1_system.png}
+  \caption{实验装置总体构成与信号流。连续激光经挡片调制后照射样品；
+  挡片由推拉电磁铁驱动，电磁铁经继电器模块由 Arduino UNO 控制；
+  测温仪从样品正面偏心位置读取温度，经 USB 虚拟串口送入上位机。}
+  \label{fig:system}
+\end{figure}
+\end{landscape}
+
+\begin{landscape}
+\begin{figure}[p]
+  \centering
+  \includegraphics[width=0.98\linewidth]{../figures/fig2_timeline.png}
+  \caption{上：从按下「开始实验」到挡片移开的延迟链，以及时间零点为何取
+  板载 \texttt{micros()} 而非 PC 发命令的时刻。下：归一化温升曲线，
+  零点前 600\,ms 为预采集基线，零点后 ${t_0}=0.1\unit{s}$ 为脉宽，
+  $M$ 为峰值点。}
+  \label{fig:timeline}
+\end{figure}
+\end{landscape}
+
+\begin{landscape}
+\begin{figure}[p]
+  \centering
+  \includegraphics[width=0.98\linewidth]{../figures/fig3_geometry.png}
+  \caption{左：俯视几何——光斑、测温点与测温半径 $r$，内嵌样品厚度 $d$ 的侧视。
+  右：同一次脉冲的温升曲线，以及软件自动执行的 $AM{:}MB' = 4{:}1$ 时间窗口截取。}
+  \label{fig:geometry}
+\end{figure}
+\end{landscape}
+
+
+\end{document}

@@ -28,7 +28,15 @@ def main(port: str, seconds: float) -> int:
 
     cfg = AcquisitionConfig(port=port, block_size=100)
     acq = HeadlessAcquisition(cfg, tb)
-    acq.start(lambda b: store.append_block(b.t_perf_ns, b.t_wall_ns, b.temp_c))
+    # 打不开串口（没插设备 / 口被占用）时不能把 traceback 摔给用户：
+    # 这是"环境不满足"，不是"程序有 bug"，应给出明确说明并返回 SKIP 码。
+    try:
+        acq.start(lambda b: store.append_block(b.t_perf_ns, b.t_wall_ns, b.temp_c))
+    except Exception as exc:                                        # noqa: BLE001
+        print(f"SKIP 无法打开 {port}：{exc}")
+        print("     这条自检需要接真实测温仪。设备接好后重跑，")
+        print("     或用 tools/real_run_once.py 做一次完整实验。")
+        return 2
 
     t_end = time.monotonic() + seconds
     while time.monotonic() < t_end and acq.is_running:
@@ -39,8 +47,8 @@ def main(port: str, seconds: float) -> int:
 
     n = len(store)
     if n == 0:
-        print("没有采到数据")
-        return 1
+        print(f"没有采到数据（{port} 无响应）")
+        return 2
 
     info = acq.info
     t = store.t_perf_all

@@ -30,6 +30,9 @@ from . import experiment as ex
 from . import theory
 from .experiment import AnalysisResult, ExperimentConfig
 from .store import envelope
+from .units import axis_label as unit_label
+from .units import subscript as _sub
+from .units import to_display as c_to_unit
 
 #: 默认平滑度。0 太毛糙、1 会把升温沿抹平，0.5 在"看得清趋势"与
 #: "不歪曲形状"之间比较平衡，也符合导出的 PNG 的要求。
@@ -44,14 +47,6 @@ DEFAULT_SMOOTH = 0.5
 #:
 #: 等实验优化到多数结果能进绿区，把它改回 True 即可恢复黄色提醒。
 SHOW_YELLOW_WARN = False
-
-
-def c_to_unit(temp_c, unit: str):
-    return np.asarray(temp_c) + 273.15 if unit == "K" else np.asarray(temp_c)
-
-
-def unit_label(unit: str) -> str:
-    return "温度 / K" if unit == "K" else "温度 / °C"
 
 
 class ResultWindow(QMainWindow):
@@ -583,10 +578,6 @@ class ResultWindow(QMainWindow):
         if parent is not None and hasattr(parent, "_on_result_closed"):
             parent._on_result_closed()
         super().closeEvent(event)
-
-
-def _sub(i: int) -> str:
-    return str(i).translate(str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉"))
 
 
 def _wrap(layout) -> QWidget:
