@@ -8,6 +8,16 @@
     ├─ curve.png           截取并标注后的温升曲线
     └─ 实验结论.md
 
+多脉冲（重复单脉冲）时由 :func:`export_multi` 打包，**按页面**产出::
+
+    result_20261203_201500/
+    ├─ page1_full.png/.csv      全窗口（含回温等待），只标注不计算 α/k
+    ├─ page2_pulse1.png/.csv    第 1 炮，单脉冲逻辑
+    ├─ page3_pulse2.png/.csv    第 2 炮 …
+    ├─ pageN_average.png/.csv   平均单峰
+    ├─ config.json              配置 + 多脉冲时序 + 各页分析摘要
+    └─ 实验结论.md              概览 / 各炮 / 平均，分节
+
 为什么打包而不是散放一个文件夹：将来「分析」页的「导入」按钮只需要
 选一个 zip，不必让用户去找目录；也避免用户误改其中某个文件导致
 CSV 与标注对不上。
@@ -17,6 +27,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 import zipfile
 
@@ -329,6 +340,316 @@ def export_result(zip_path: str, cfg: ExperimentConfig, res: AnalysisResult,
         z.writestr(f"{folder}/curve.png", png)
         z.writestr(f"{folder}/实验结论.md", md_text.encode("utf-8"))
     return zip_path
+
+
+def export_multi(zip_path: str, cfg: ExperimentConfig, pulses: list,
+                 avg, full, t_all: np.ndarray, temp_all: np.ndarray,
+                 unit: str, device_note: str = "",
+                 smooth_level: float = 0.0, baseline_c: float = 0.0) -> str:
+    """多脉冲（重复单脉冲）的打包：按页面产出 png / csv，一份总配置与总述。
+
+    包内结构（zip 根目录下，解压即得一个文件夹）::
+
+        page1_full.png        全窗口（含回温等待），只标注不计算 α/k
+        page1_full.csv        全段原始数据
+        page2_pulse1.png      第 1 炮，单脉冲逻辑截取 + 标注 + 拟合
+        page2_pulse1.csv      第 1 炮窗口内数据（时间以本炮零点为 0）
+        page3_pulse2.png      …
+        pageN_average.png     平均单峰
+        pageN_average.csv     平均单峰数据（公共时间轴）
+        config.json           实验配置 + 各页分析摘要 + 多脉冲时序
+        实验结论.md           全窗口概览 / 各单脉冲 / 平均，分节
+    """
+    from . import multipulse as mp_mod
+
+    zip_path = os.path.abspath(zip_path)
+    folder = os.path.splitext(os.path.basename(zip_path))[0]
+
+    entries: list[tuple[str, bytes]] = []
+
+    def add_png(name: str, t, y, res, thermal, title_extra: str = ""):
+        cfg_show = cfg
+        if title_extra:
+            from dataclasses import replace as _replace
+            cfg_show = _replace(cfg, material=(cfg.material or "") + title_extra)
+        png = _render_png(t, y, res, unit, smooth_level, cfg_show,
+                          thermal=thermal)
+        entries.append((name, png))
+
+    # ---- 页 1：全窗口 ----
+    if full.window is not None:
+        lo, hi = full.window
+        keep = (t_all >= lo) & (t_all <= hi)
+        t_full, y_full = t_all[keep], temp_all[keep]
+        if t_full.size < 2:
+            t_full, y_full = t_all, temp_all
+    else:
+        t_full, y_full = t_all, temp_all
+    add_png("page1_full.png", t_full, y_full, full, None, "（全窗口）")
+    entries.append(("page1_full.csv", _csv_bytes_multi(
+        t_all, temp_all, cfg, "全窗口 A→B 全段（未截取）")))
+
+    # ---- 页 2..n+1：各单脉冲 ----
+    for i, p in enumerate(pulses, 1):
+        add_png(f"page{i + 1}_pulse{i}.png", p.t, p.temp, p.res, p.thermal,
+                f"（脉冲 {i}）")
+        entries.append((f"page{i + 1}_pulse{i}.csv", _csv_bytes_multi(
+            p.t, p.temp, cfg,
+            f"脉冲 {i}，窗口内数据（时间以本炮零点为 0）")))
+
+    # ---- 最后一页：平均单峰 ----
+    n_pages = 2 + len(pulses)
+    if avg is not None:
+        add_png(f"page{n_pages}_average.png", avg.t, avg.temp, avg.res,
+                avg.thermal, "（平均单峰）")
+        entries.append((f"page{n_pages}_average.csv", _csv_bytes_multi(
+            avg.t, avg.temp, cfg,
+            f"平均单峰：{len(pulses)} 炮按各自零点对齐后逐点平均")))
+
+    json_text = _config_to_json_multi(cfg, full, pulses, avg, unit, baseline_c)
+    md_text = _conclusion_multi(cfg, full, pulses, avg, unit, baseline_c)
+    if device_note:
+        md_text += f"\n---\n\n采集设备：{device_note}\n"
+
+    os.makedirs(os.path.dirname(zip_path) or ".", exist_ok=True)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, blob in entries:
+            z.writestr(f"{folder}/{name}", blob)
+        z.writestr(f"{folder}/config.json", json_text.encode("utf-8"))
+        z.writestr(f"{folder}/实验结论.md", md_text.encode("utf-8"))
+    return zip_path
+
+
+def _csv_bytes_multi(t: np.ndarray, temp_c: np.ndarray,
+                     cfg: ExperimentConfig, note: str) -> bytes:
+    """多脉冲各页的 CSV。与单脉冲 CSV 同列，只是说明段不同。"""
+    buf = io.StringIO()
+    buf.write(f"# LFA 多脉冲结果 — {note}\n")
+    buf.write(f"# 实验开始: {cfg.started_at}  结束: {cfg.ended_at}\n")
+    if cfg.zero_wall_ns:
+        buf.write(f"# 时间零点(墙钟): {format_wall_iso(cfg.zero_wall_ns)}\n")
+    buf.write(f"# 样品: {cfg.material or '未填写'}  "
+              f"比热容 {cfg.specific_heat:g} J/(kg·K)  "
+              f"密度 {cfg.density:g} kg/m³\n")
+    buf.write("# 列: t_rel_s(相对本页零点) temp_c\n")
+    w = csv.writer(buf)
+    w.writerow(["t_rel_s", "temp_c"])
+    for i in range(t.size):
+        w.writerow([f"{t[i]:.6f}", f"{float(temp_c[i]):.2f}"])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def _analysis_dict(res: AnalysisResult) -> dict:
+    return {
+        "ok": res.ok,
+        "reason": res.reason,
+        "delta_t_c": res.delta_t,
+        "t_b": res.t_b,
+        "window": list(res.window) if res.window else None,
+        "window_clamped": res.window_clamped,
+        "missing_pulses": res.missing_pulses,
+        "peaks": [{"t": p.t, "temp_c": p.temp_c} for p in res.peaks],
+        "intervals": [
+            {"label": iv.label, "t0": iv.t0, "t1": iv.t1,
+             "duration": iv.duration}
+            for iv in res.intervals
+        ],
+    }
+
+
+def _thermal_dict(thermal) -> dict | None:
+    if thermal is None:
+        return None
+    if not thermal.ok:
+        return {"model": "2d-line-source-finite-pulse",
+                "ok": False, "reason": thermal.reason}
+    return {
+        "model": "2d-line-source-finite-pulse",
+        "ok": True,
+        "alpha_mm2_s": thermal.alpha_mm2_s,
+        "alpha_err_mm2_s": thermal.alpha_err * 1e6,
+        "alpha_ok": thermal.alpha_ok,
+        "k_w_mk": thermal.k_w_mk,
+        "k_err_w_mk": thermal.k_err,
+        "dtheta_peak_c": thermal.dtheta_peak,
+        "t_peak_s": thermal.t_peak_s,
+        "t_rise_s": thermal.t_rise_s,
+        "noise_c": thermal.noise_c,
+        "snr": thermal.snr,
+        "plateau_s": list(thermal.t_plateau),
+        "baseline_c": thermal.baseline_c,
+        "trusted": thermal.trusted,
+        "fit": {
+            "ok": thermal.fit.ok,
+            "good": thermal.fit.good,
+            "alpha_mm2_s": thermal.fit.alpha * 1e6,
+            "rmse_c": thermal.fit.rmse,
+            "rel_rmse": thermal.fit.rel_rmse,
+            "t_peak_model_s": thermal.fit.t_peak_model,
+            "t_peak_data_s": thermal.fit.t_peak_data,
+        },
+        "notes": list(thermal.notes),
+    }
+
+
+def _config_to_json_multi(cfg: ExperimentConfig, full, pulses: list, avg,
+                          unit: str, baseline_c: float) -> str:
+    payload = {
+        "format": "lfa-result-multi/1",
+        "config": cfg.to_dict(),
+        "display": {"temp_unit": unit},
+        "multipulse": {
+            "baseline_c": baseline_c,
+            "n_pulses": len(pulses),
+            "zeros_rel_s": [float(z) for z in (cfg.pulse_zeros_rel_s or [])],
+            "waits_s": [float(w) for w in (cfg.pulse_waits_s or [])],
+            "stable_flags": [bool(b) for b in (cfg.pulse_stable_flags or [])],
+        },
+        "pages": {
+            "full": {"analysis": _analysis_dict(full), "thermal": None},
+            "pulses": [
+                {"index": p.index, "zero_s": p.zero_s,
+                 "wait_s": p.wait_s, "stable": p.stable,
+                 "analysis": _analysis_dict(p.res),
+                 "thermal": _thermal_dict(p.thermal)}
+                for p in pulses
+            ],
+            "average": (None if avg is None else
+                        {"analysis": _analysis_dict(avg.res),
+                         "thermal": _thermal_dict(avg.thermal)}),
+        },
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _conclusion_multi(cfg: ExperimentConfig, full, pulses: list, avg,
+                      unit: str, baseline_c: float) -> str:
+    """多脉冲结论：概览 + 每炮 + 平均，分节写清。"""
+    usym = "K" if unit == "K" else "°C"
+    t_off = 273.15 if unit == "K" else 0.0
+    n = len(pulses)
+    out = [
+        "# LFA 变温导热系数测量 — 多脉冲结果",
+        "",
+        f"本次实验以**重复单脉冲**的方式打了 {n} 炮：每打完一炮等样品回到"
+        f"基线并稳定，再打下一炮。各炮按各自的时间零点独立分析。",
+        "",
+        "## 实验配置",
+        "",
+        "| 项 | 值 |",
+        "| --- | --- |",
+        f"| 样品材料 | {cfg.material or '（未填写）'} |",
+        f"| 比热容 c_p | {cfg.specific_heat:g} J/(kg·K) |",
+        f"| 密度 ρ | {cfg.density:g} kg/m³ |",
+        f"| 测温半径 r | {cfg.radius_mm:g} mm |",
+        f"| 样品厚度 | {cfg.thickness_mm:g} mm（仅记录） |",
+        f"| 表面吸收率 | {cfg.absorptivity:g}（仅记录） |",
+        f"| 激光功率 | {cfg.laser_power_w:g} W（仅记录） |",
+        f"| 激光脉宽 | {cfg.pulse_width_s:g} s |",
+        f"| 脉冲数 | {n} |",
+        f"| 最长等待 | {cfg.max_cool_wait_s:g} s |",
+        f"| 判稳阈值 | ±{cfg.cool_tol_abs_c:g} °C，"
+        f"{cfg.cool_window_s:g} s 内极差 ≤{cfg.cool_tol_span_c:g} °C |",
+        f"| 冷态基线 | {baseline_c + t_off:.3f} {usym} |",
+        f"| 开始 | {cfg.started_at or '—'} |",
+        f"| 结束 | {cfg.ended_at or '—'} |",
+        "",
+        "## 各炮时序",
+        "",
+        "| 炮 | 零点（相对第 1 炮） | 与上一炮间隔 | 开炮前回温 |",
+        "| --- | --- | --- | --- |",
+    ]
+    for p in pulses:
+        stable = "✓ 已判稳" if p.stable else "⚠ 未回温（超时强制开炮）"
+        out.append(f"| {p.index} | {p.zero_s:.3f} s | "
+                   f"{p.wait_s:.2f} s | {stable} |")
+    if not all(p.stable for p in pulses[1:]):
+        out += ["", "> ⚠ 有炮次在样品未回温时强制开出，该炮的基线偏高，"
+                    "温升会被低估；α/k 应以回温充分的炮次为准。"]
+
+    out += ["", "## 全窗口概览", ""]
+    if full.ok:
+        out.append(f"- 识别到 {len(full.peaks)} 个温度峰，"
+                   f"最大温升 {full.delta_t:.2f} °C")
+        if full.missing_pulses:
+            out.append(f"- ⚠ 配置 {n} 炮，只识别到 {len(full.peaks)} 个峰"
+                       f"（缺 {full.missing_pulses} 炮）")
+    else:
+        out.append(f"- ⚠ {full.reason}")
+    out.append("- 全窗口含回温等待段，**不计算 α/k**（二维线源模型只描述"
+               "一次脉冲的响应）。")
+
+    out += ["", "## 各炮结果", ""]
+    for p in pulses:
+        out += [f"### 脉冲 {p.index}", ""]
+        out += _single_summary(p.res, p.thermal, usym)
+        out += [""]
+
+    if avg is not None:
+        out += ["## 平均单峰", "",
+                f"{n} 炮按**各自零点**对齐后逐点平均。按零点对齐而不是按峰"
+                f"对齐：峰时刻本身就是要测的量，把峰平移到一起会人为抹掉"
+                f"峰时刻的散布，反解出的 α 也就不再有物理含义。",
+                ""]
+        out += _single_summary(avg.res, avg.thermal, usym)
+        out += [""]
+        out += ["**各炮 α 的散布**（用于判断重复性）", ""]
+        alphas = [(p.index, p.thermal.alpha_mm2_s)
+                  for p in pulses
+                  if p.thermal is not None and getattr(p.thermal, "alpha_ok",
+                                                       False)]
+        if len(alphas) >= 2:
+            v = [a for _, a in alphas]
+            mean = sum(v) / len(v)
+            spread = (max(v) - min(v)) / mean if mean else 0.0
+            out.append("| 炮 | α (mm²/s) | 相对平均 |")
+            out.append("| --- | --- | --- |")
+            for idx, a in alphas:
+                out.append(f"| {idx} | {a:.3f} | {(a / mean - 1) * 100:+.1f}% |")
+            out.append("")
+            out.append(f"极差 / 平均 = {spread * 100:.1f}%。"
+                       f"这个数反映重复性：它比单次的 α 误差更能说明"
+                       f"「这套装置能不能稳定复现」。")
+        else:
+            out.append("可用于比较的 α 不足两炮。")
+
+    out += ["", "## 说明", "",
+            "- α 由峰时刻反解，k = α·ρ·c_p 与 α 绑定；"
+            "激光功率、吸收率、厚度只作记录。",
+            "- 全窗口页只作展示，不给出数值结论。",
+            ""]
+    return "\n".join(out)
+
+
+def _single_summary(res: AnalysisResult, thermal, usym: str) -> list[str]:
+    """一炮的简要结论（各炮与平均页共用）。"""
+    out: list[str] = []
+    if not res.ok:
+        return [f"- ⚠ 该炮未能分析：{res.reason}"]
+    out.append(f"- 温升 {res.delta_t:.2f} °C，"
+               f"峰 {len(res.peaks)} 个，B = {res.t_b:.3f} s")
+    if res.window is not None:
+        lo, hi = res.window
+        tail = "" if not res.window_clamped else "（⚠ B′ 被截到 B，非 4:1）"
+        out.append(f"- 展示窗口 {lo:.3f} – {hi:.3f} s{tail}")
+    if thermal is None:
+        out.append("- 未计算 α/k")
+        return out
+    if not thermal.ok:
+        out.append(f"- ⚠ α/k 未能计算：{thermal.reason}")
+        return out
+    if thermal.alpha_ok:
+        out.append(f"- α = {thermal.alpha_mm2_s:.3f} ± "
+                   f"{thermal.alpha_err * 1e6:.3f} mm²/s")
+        out.append(f"- k = {thermal.k_w_mk:.2f} ± {thermal.k_err:.2f} "
+                   f"W/(m·K)（= α·ρ·c_p）")
+    else:
+        out.append("- α 不可用（峰时刻贴近脉宽，反解发散），k 随之不可用")
+    if thermal.fit.ok:
+        out.append(f"- 整条曲线拟合：α = {thermal.fit.alpha * 1e6:.3f} mm²/s，"
+                   f"残差 {thermal.fit.rel_rmse * 100:.1f}%，"
+                   f"{'可信' if thermal.trusted else '仅作量级参考'}")
+    return out
 
 
 def _label_tex(label: str) -> str:

@@ -103,6 +103,8 @@ class LivePlot(QWidget):
         #: 数据起点通常在 0 之前（开火前预采集的基线），那段负时间如实画出。
         self.zero_perf_ns: int | None = None
         self._rel_mode = False
+        #: 多脉冲的后续脉冲竖线（每一炮一条，标号「脉冲 2」…）
+        self._pulse_lines: list = []
 
         pg.setConfigOptions(antialias=False, background="w", foreground="k")
         self.plot = pg.PlotWidget()
@@ -177,6 +179,28 @@ class LivePlot(QWidget):
         """设定横轴 0 对应的 perf 时间戳（= 时间零点）。"""
         self.zero_perf_ns = None if perf_ns is None else int(perf_ns)
         self.view_changed.emit()
+
+    def add_pulse_marker(self, x_s: float, label: str) -> None:
+        """在横坐标 ``x_s``（相对第一炮的秒数）处加一条脉冲竖线。
+
+        多脉冲时每一炮都有自己的零点。横轴统一以**第一炮**为 0，后续脉冲
+        各画一条竖虚线并标号，这样「峰 → 冷却 → 回稳 → 再一炮」的全过程
+        能在一张图上读出来。
+        """
+        line = pg.InfiniteLine(
+            angle=90, movable=False,
+            pen=pg.mkPen("#2c7fb8", width=1.0, style=Qt.PenStyle.DotLine),
+            label=label,
+            labelOpts={"position": 0.95, "color": "#2c7fb8",
+                       "fill": (255, 255, 255, 190)})
+        line.setPos(float(x_s))
+        self.plot.addItem(line)
+        self._pulse_lines.append(line)
+
+    def clear_pulse_markers(self) -> None:
+        for ln in self._pulse_lines:
+            self.plot.removeItem(ln)
+        self._pulse_lines = []
 
     def set_temp_unit(self, unit: str) -> None:
         """切换纵轴显示单位（"C" / "K"）。数据本身不变。"""

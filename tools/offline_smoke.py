@@ -61,8 +61,13 @@ def main() -> int:
     check(ratio > 0.55, "曲线区占窗口宽度 > 55%", f"{ratio:.1%}")
 
     print(f"设备状态栏：{win.lbl_sig.text()!r}")
-    check("未连接" in win.lbl_sig.text(),
-          "无设备时明确提示，而不是空白", win.lbl_sig.text())
+    # 这条不能写死"必须显示未连接"：跑测试的机器可能正插着测温仪，
+    # 那时状态栏显示的是真实设置（"平均 1 ms … 适合 LFA 测量"），
+    # 同样是对的。真正要守的是**不许空白**，以及两种情形各自有明确措辞。
+    sig = win.lbl_sig.text().strip()
+    check(bool(sig) and ("未连接" in sig or "设备当前" in sig),
+          "设备状态栏有明确提示（未连接 / 设备当前），不是空白", sig
+          .replace("\n", " ")[:46])
 
     cases = [
         ("应用平均时间", win._apply_avg_value),

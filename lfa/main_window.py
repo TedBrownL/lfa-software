@@ -24,7 +24,10 @@ from .experiment import (
     ExperimentConfig, analyze,
 )
 from .export import ExportMeta, export_csv
-from .optris import DeviceInfo
+from .multipulse import (
+    COOL_TOL_ABS_C, COOL_TOL_SPAN_C, COOL_WINDOW_S,
+    baseline_level, cooling_stable, min_settle_s,
+)
 from .plot import LivePlot
 from .store import TraceStore
 from .timebase import NS, TimeBase, format_wall
@@ -71,9 +74,28 @@ class MainWindow(QMainWindow):
         self._trig_shown: tuple | None = None
         #: 上一次画到界面上的连接耗时（秒），用于连接中每秒刷新计数
         self._trig_secs_shown = 0.0
-        #: 实验状态机：idle → arming（等预采集）→ firing（已开火，等回报）→ running
+        #: 实验状态机（多脉冲 = 重复单脉冲）：
+        #: idle → arming（等预采集）→ firing（已开火，等回报）→ running
+        #: running 中若还有后续脉冲，进入 cooling（等回温）→ 再 firing。
         self._exp_phase = "idle"
         self._arm_deadline = 0.0          # perf_counter 时刻，到点开火
+        #: 本次实验已成功打出的脉冲数（1 起）
+        self._pulse_idx = 0
+        #: 还计划打几炮（= 配置的脉冲数）
+        self._pulse_total = 1
+        #: 各脉冲零点（perf ns），第一个是全局零点
+        self._pulse_zeros_ns: list[int] = []
+        #: 相邻两炮的实际间隔（s），第一个为 0
+        self._pulse_waits_s: list[float] = []
+        #: 各炮开炮前是否判定已回温
+        self._pulse_stable: list[bool] = []
+        #: 本实验的基线温度（°C），由第一炮前的预采集段给出
+        self._baseline_c = 0.0
+        #: 本次开火是否在"已回温"的前提下发出（写进 _pulse_stable）
+        self._pulse_pending_stable = True
+        #: cooling 阶段：最早允许判稳的时刻、强制开炮的死线（perf_counter）
+        self._cool_from = 0.0
+        self._cool_deadline = 0.0
         self._arm_timer = QTimer(self)
         self._arm_timer.setInterval(5)
         self._arm_timer.timeout.connect(self._on_arm_tick)
@@ -327,11 +349,12 @@ class MainWindow(QMainWindow):
                                   "每个脉冲 = 电磁铁通电一次（挡片移开一次）。")
         f.addRow("脉冲数", self.sp_pulsen)
 
-        self.sp_gap = _dspin(0.05, 60.0, 1.0, 0.1, " s")
+        self.sp_gap = _dspin(1.0, 600.0, 60.0, 5.0, " s")
         self.sp_gap.setToolTip(
-            "多脉冲时，相邻两次遮挡之间的间隔（挡片处于挡光位的时间）。\n"
-            "间隔太短，样品还没冷却到基线，相邻峰就会连成一片。")
-        f.addRow("脉冲间隔", self.sp_gap)
+            "多脉冲时等待样品回温的**上限**。\n"
+            "判稳成功会立刻打下一炮，不会等满这么久；\n"
+            "超时仍未回温就强制开炮，并在结论里标注「未回温」。")
+        f.addRow("最长等待", self.sp_gap)
 
         # 样品：下拉可选预设，也可直接输入材料名（此时用默认参数）
         self.cb_material = QComboBox()
@@ -799,7 +822,10 @@ class MainWindow(QMainWindow):
             laser_power_w=float(self.sp_power.value()),
             pulse_width_s=float(self.sp_pulsew.value()),
             pulse_count=int(self.sp_pulsen.value()),
-            pulse_gap_s=float(self.sp_gap.value()),
+            max_cool_wait_s=float(self.sp_gap.value()),
+            cool_tol_abs_c=COOL_TOL_ABS_C,
+            cool_tol_span_c=COOL_TOL_SPAN_C,
+            cool_window_s=COOL_WINDOW_S,
             material=(self.cb_material.currentText() or "").strip(),
             specific_heat=float(self.sp_heat.value()),
             density=float(self.sp_density.value()),
@@ -851,6 +877,15 @@ class MainWindow(QMainWindow):
         self._exp_phase = "starting"
         self._pre_roll_started = False
         self._fire_seq_seen = -1
+        # 多脉冲时序：逐炮记录零点、间隔、是否回温
+        self._pulse_idx = 0
+        self._pulse_total = max(1, int(cfg.pulse_count))
+        self._pulse_zeros_ns = []
+        self._pulse_waits_s = []
+        self._pulse_stable = []
+        self._pulse_pending_stable = True
+        self._baseline_c = 0.0
+        self.plot.clear_pulse_markers()
         #: arming 阶段的兜底超时（perf_counter 时刻）。采集端一块数据都推不上来
         #: 时（子进程起不来、串口无响应），不能永远停在"建立基线"——
         #: 那样按钮全灰、用户只能杀进程。到点仍未开火就明确报错中止。
@@ -899,14 +934,16 @@ class MainWindow(QMainWindow):
             return
         self._arm_timer.stop()
         self._exp_phase = "firing"
+        # 多脉冲 = 重复单脉冲：**每次只让固件打一炮**，回温后由软件再发下一炮。
+        # 不再用固件的 TRAIN 连发——那样软件完全不知道每炮的零点，
+        # 就没法给每个单脉冲一个独立的时间基准。
         on_ms = max(1, int(round(self.exp_cfg.pulse_width_s * 1000)))
-        n = max(1, int(self.exp_cfg.pulse_count))
-        off_ms = max(0, int(round(self.exp_cfg.pulse_gap_s * 1000)))
-        self.lbl_exp_state.setText(f"正在施加脉冲（{n} × {on_ms} ms）…")
+        self.lbl_exp_state.setText(
+            f"正在施加脉冲 {self._pulse_idx + 1}/{self._pulse_total}"
+            f"（{on_ms} ms）…")
         self.statusBar().showMessage(
-            f"已发出触发命令：{n} 个脉冲，脉宽 {on_ms} ms"
-            + (f"，间隔 {off_ms} ms" if n > 1 else ""))
-        if not self.trig.fire_async(on_ms=on_ms, n_pulses=n, off_ms=off_ms):
+            f"已发出触发命令：第 {self._pulse_idx + 1} 炮，脉宽 {on_ms} ms")
+        if not self.trig.fire_async(on_ms=on_ms, n_pulses=1, off_ms=0):
             self._on_fire_failed("触发链路忙或已断开，未能施加脉冲")
             return
         # 这里**不能**停掉定时器：脉冲的结束回报要在 firing 阶段轮询。
@@ -925,6 +962,68 @@ class MainWindow(QMainWindow):
             self._arm_after_pre_roll()
         elif self._exp_phase == "firing":
             self._poll_fire_result()
+        elif self._exp_phase == "cooling":
+            self._poll_cooling()
+
+    def _poll_cooling(self) -> None:
+        """等样品回到基线并稳定，然后打下一炮。
+
+        判据见 :func:`lfa.multipulse.cooling_stable`：最近 ``cool_window_s``
+        内「相对基线偏差 ≤ cool_tol_abs_c」且「极差 ≤ cool_tol_span_c」。
+
+        另外还有**最早开炮时刻**：打完一炮后至少等 ``min_settle_s``，
+        否则升温沿刚开始的那一瞬间「极差小」，会被误判成稳定。
+        """
+        cfg = self.exp_cfg
+        if cfg is None:
+            return
+        now = time.perf_counter()
+        t_perf = self.store.t_perf_all
+        if t_perf.size == 0:
+            return
+        # 只用第一炮零点之后的相对秒数：
+        # 判稳窗口以「当前时刻」为参照，而采集数据的时间基就是 perf_counter，
+        # 所以直接换成相对全局零点的秒数即可。
+        t_rel = (t_perf - int(self._zero_perf_ns)) / NS
+        temp = self.store.temp_all.astype(np.float64)
+
+        elapsed = now - self._cool_from
+        timeout = now >= self._cool_deadline
+        if elapsed < 0:
+            self.lbl_exp_state.setText(
+                f"已打 {self._pulse_idx}/{self._pulse_total} 炮\n"
+                f"等升温沿走完（{-elapsed:.1f} s 后开始判稳）")
+            return
+
+        ok, msg = cooling_stable(
+            t_rel, temp, self._baseline_c,
+            tol_abs=cfg.cool_tol_abs_c, tol_span=cfg.cool_tol_span_c,
+            window_s=cfg.cool_window_s)
+        remain = max(0.0, self._cool_deadline - now)
+        if ok:
+            self._fire_next_pulse(stable=True)
+        elif timeout:
+            self._fire_next_pulse(stable=False)
+        else:
+            self.lbl_exp_state.setText(
+                f"已打 {self._pulse_idx}/{self._pulse_total} 炮\n"
+                f"等待回温（最长还剩 {remain:.0f} s）\n{msg}")
+
+    def _fire_next_pulse(self, stable: bool) -> None:
+        """打下一炮。``stable=False`` 表示等超时了，强制开炮。"""
+        self._pulse_pending_stable = bool(stable)
+        self._arm_timer.stop()
+        self._exp_phase = "firing"
+        on_ms = max(1, int(round(self.exp_cfg.pulse_width_s * 1000)))
+        nxt = self._pulse_idx + 1
+        self.lbl_exp_state.setText(f"正在施加脉冲 {nxt}/{self._pulse_total} …")
+        if not stable:
+            self.statusBar().showMessage(
+                f"⚠ 样品未回温，已强制打第 {nxt} 炮（结论里会标注）")
+        if not self.trig.fire_async(on_ms=on_ms, n_pulses=1, off_ms=0):
+            self._on_fire_failed("触发链路忙或已断开，未能施加脉冲")
+            return
+        self._arm_timer.start()
 
     def _poll_fire_result(self) -> None:
         """轮询电磁铁那边有没有开出结果（后台线程完成后置 result_seq）。
@@ -939,34 +1038,69 @@ class MainWindow(QMainWindow):
             self._on_fire_failed(res.reason or "脉冲未施加")
             return
 
-        # ---- 时间零点：板子记的通电时刻，已换算到 PC 单调时钟 ----
-        self._zero_perf_ns = int(res.zero_perf_ns)
-        zero_wall = self.timebase.wall_from_perf(self._zero_perf_ns)
-        self.zero_wall_ns = int(zero_wall)
+        # ---- 本炮的时间零点：板子记的通电时刻，已换算到 PC 单调时钟 ----
+        prev_zero = self._pulse_zeros_ns[-1] if self._pulse_zeros_ns else None
+        zero_ns = int(res.zero_perf_ns)
+        self._pulse_zeros_ns.append(zero_ns)
+        self._pulse_stable.append(bool(self._pulse_pending_stable))
+        if prev_zero is None:
+            self._pulse_waits_s.append(0.0)
+            # 全局零点 = 第一炮的零点（结果页的横轴 0）
+            self._zero_perf_ns = zero_ns
+            zero_wall = self.timebase.wall_from_perf(zero_ns)
+            self.zero_wall_ns = int(zero_wall)
+            cfg = self.exp_cfg
+            cfg.zero_wall_ns = int(zero_wall)
+            self.plot.set_zero_perf(zero_ns)
+            self.plot.set_rel_mode(True)
+            self.plot.set_zero_time(int(zero_wall))
+        else:
+            self._pulse_waits_s.append((zero_ns - prev_zero) / NS)
+            # 逐脉冲竖线：横轴仍是相对第一炮的秒数，后续脉冲各自标一条线
+            self.plot.add_pulse_marker(
+                (zero_ns - int(self._zero_perf_ns)) / NS,
+                f"脉冲 {self._pulse_idx + 1}")
+        self._follow_started = True
+
         cfg = self.exp_cfg
-        cfg.zero_wall_ns = int(zero_wall)
         cfg.start_delay_s = 0.0          # 结束后按实际首点重算
         cfg.trigger_offset_ms = float(res.offset_ms)
         cfg.trigger_uncertainty_ms = float(res.uncertainty_ms)
         cfg.trigger_ok = bool(res.done_ok)
 
-        self.plot.set_zero_perf(self._zero_perf_ns)
-        self.plot.set_rel_mode(True)
-        self.plot.set_zero_time(int(zero_wall))
-        self._follow_started = True
-
-        self._exp_phase = "running"
-        self._arm_timer.stop()
+        self._pulse_idx += 1
         self.btn_exp_stop.setEnabled(True)
         self.lbl_exp_state.setStyleSheet("color:#c0392b;font-weight:600;")
         warn = "" if res.done_ok else "\n⚠ 未收到完整的结束回报"
+
+        if self._pulse_idx < self._pulse_total:
+            # 还有后续脉冲：进入等回温。定时器保持运行，由 _on_arm_tick 判稳。
+            self._exp_phase = "cooling"
+            settle = min_settle_s(self.exp_cfg.pulse_width_s)
+            now = time.perf_counter()
+            self._cool_from = now + settle
+            self._cool_deadline = (now + settle
+                                   + max(self.exp_cfg.max_cool_wait_s, 0.1))
+            self.lbl_exp_state.setText(
+                f"已打 {self._pulse_idx}/{self._pulse_total} 炮\n"
+                f"等待回温（判稳即开下一炮，最长 "
+                f"{self.exp_cfg.max_cool_wait_s:g} s）{warn}")
+            self.statusBar().showMessage(
+                f"第 {self._pulse_idx} 炮已完成，等待样品回温 …")
+            self._arm_timer.start()
+            return
+
+        # 全部打完：停在 running，等用户点「结束实验」
+        self._exp_phase = "running"
+        self._arm_timer.stop()
         self.lbl_exp_state.setText(
-            f"进行中：{res.n_pulses} 个脉冲\n"
-            f"零点 {format_wall(int(zero_wall))}\n"
-            f"（脉冲真正开始的时刻，±{res.uncertainty_ms:.2f} ms）{warn}")
+            f"已完成全部 {self._pulse_total} 炮\n"
+            f"零点 {format_wall(int(self.zero_wall_ns))}\n"
+            f"（±{res.uncertainty_ms:.2f} ms）\n"
+            f"可以点「结束实验」了{warn}")
         self.statusBar().showMessage(
-            f"实验进行中，时间零点已锁定（{res.n_pulses} × {res.on_ms} ms，"
-            f"零点不确定度 ±{res.uncertainty_ms:.2f} ms）")
+            f"全部 {self._pulse_total} 炮已完成，"
+            f"零点不确定度 ±{res.uncertainty_ms:.2f} ms")
 
     def _on_fire_failed(self, reason: str) -> None:
         """脉冲没打出去：这次实验没有意义，停采并如实说明。"""
@@ -988,7 +1122,7 @@ class MainWindow(QMainWindow):
         """结束实验：停采 → 分析 → 弹出结果窗口。"""
         if self.exp_cfg is None:
             return
-        if self._exp_phase in ("starting", "arming", "firing"):
+        if self._exp_phase in ("starting", "arming", "firing", "cooling"):
             # 还没开火就结束：这次没有脉冲，等于白测
             self._arm_timer.stop()
             self._exp_phase = "idle"
@@ -1031,6 +1165,18 @@ class MainWindow(QMainWindow):
         # 数据起点相对零点的位置。接了机械遮挡后通常是负值（预采集基线），
         # 早期无触发版本是正值（子进程 spawn 造成的空档）。
         cfg.start_delay_s = float(t[0])
+
+        # 多脉冲时序写进配置：结果页与导出都靠它分段。
+        # 零点统一换算成**相对第一炮**的秒数，非法值（0）时退回按配置推算。
+        if self._pulse_zeros_ns and self._zero_perf_ns is not None:
+            base = int(self._pulse_zeros_ns[0])
+            cfg.pulse_zeros_rel_s = [
+                (int(z) - base) / NS for z in self._pulse_zeros_ns]
+            cfg.pulse_stable_flags = list(self._pulse_stable)
+            cfg.pulse_waits_s = list(self._pulse_waits_s)
+            # 实际打出的炮数可能少于配置（中途结束），以实际为准
+            cfg.pulse_count = len(self._pulse_zeros_ns)
+        cfg.baseline_c = float(self._baseline_c)
 
         res = analyze(t, temp, cfg)
         self._dirty = False
@@ -1103,10 +1249,16 @@ class MainWindow(QMainWindow):
                 self.plot.start_session(int(self.store.t_wall_all[0]))
                 self._follow_started = True
         elif self._exp_phase == "arming":
-            # 整段实验里唯一需要"看数据说话"的时机：首批数据到了，
-            # 从这里开始倒计时，保证零点之前真的有一段基线。
+            # 首批数据到了：记下基线温度（判"回温"的参照），并开始预采集倒计时。
             if not self._pre_roll_started:
                 self._pre_roll_started = True
+                temp = self.store.temp_all
+                if temp.size:
+                    # 预采集段就是零点前的那一小段，此时样品处于环境温度。
+                    # 取 80% 分位而不是中位数：刚起步的几块数据里可能混着
+                    # 上一炮的余温（不会，但保留这点余量更稳），用分位能避开
+                    # 偶发的低值毛刺。
+                    self._baseline_c = float(np.percentile(temp, 80.0))
                 self._arm_deadline = time.perf_counter() + PRE_ROLL_MS / 1000.0
                 self._arm_timer.start()
 

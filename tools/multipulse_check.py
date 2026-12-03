@@ -1,0 +1,232 @@
+"""多脉冲 = 重复单脉冲：分段、回温判稳、平均、导出。
+
+为什么要单独测：多脉冲的语义在 2026-12 整体改过——从「固件连发 n 炮、
+间隔固定」改成「软件逐炮发、判稳后再发下一炮」。旧路径的每一处假设都要
+重新验一遍，尤其是：
+
+  * 每个单脉冲是否真的用自己的零点重新定基准（而不是共用第一个零点）；
+  * 回温判据是否真的"两条同时成立"，只看一条都会出错；
+  * 平均单峰是否按**零点**对齐（按峰对齐会抹掉峰时刻的散布 → α 失真）；
+  * 导出的页面数、文件名、CSV 行数是否与页面一一对应。
+
+用法：
+    D:/MINICONDA/envs/casimir/python.exe tools/multipulse_check.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import zipfile
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from lfa import experiment as ex          # noqa: E402
+from lfa import multipulse as mp          # noqa: E402
+from lfa import theory as th              # noqa: E402
+from lfa.experiment import ExperimentConfig   # noqa: E402
+
+_fail: list[str] = []
+
+
+def check(cond, name, detail=""):
+    print(("  PASS  " if cond else "  FAIL  ") + name
+          + (f"   [{detail}]" if detail else ""))
+    if not cond:
+        _fail.append(name)
+
+
+# --------------------------------------------------------------------------
+# 合成一段 2 脉冲数据：两炮各有一个升温峰，中间是回温段
+# --------------------------------------------------------------------------
+ALPHA = 40.0e-6       # m²/s（铝量级）
+R = 9.5e-3
+T0 = 0.1
+RHO, CP = 2700.0, 900.0
+
+
+def synth_pulse(tt: np.ndarray, t_zero: float, peak_c: float = 1.4) -> np.ndarray:
+    """在 tt 上叠加一次脉冲响应（以 t_zero 为脉冲起点）。
+
+    幅度由目标峰值反推：``θ = amp·shape``，峰值 = ``amp·G``，
+    所以 ``amp = peak_c / G``。直接给 amp 会让峰值随 α、r 变化，
+    合成数据的"温升够不够判据"就变成了碰运气（实测给 amp=1.4 时
+    峰值只有 0.09 °C，被温升闸门判成噪声）。
+    """
+    u = tt - t_zero
+    a = R * R / (4.0 * ALPHA)
+    tp = th.peak_time(R, ALPHA, T0)
+    g = th.peak_gain(a, tp, T0)
+    amp = peak_c / g if g > 0 else peak_c
+    y = np.zeros_like(tt)
+    m = u > 0
+    if m.any():
+        y[m] = th.theta(u[m], a, T0, amp)
+    return y
+
+
+def build_data(n_pulses: int = 2, gap_s: float = 8.0,
+               fs: float = 1000.0):
+    """造一段 n 炮的完整记录，零点放在 t = 0, gap, 2gap …"""
+    zeros = [i * gap_s for i in range(n_pulses)]
+    t_end = zeros[-1] + 4.0
+    t = np.arange(-0.6, t_end, 1.0 / fs)
+    y = np.full_like(t, 26.5)
+    for z in zeros:
+        y += synth_pulse(t, z)
+    rng = np.random.default_rng(7)
+    y += rng.normal(0.0, 0.01, y.size)
+    return t, y, zeros
+
+
+def cfg_for(n: int, zeros: list[float]) -> ExperimentConfig:
+    return ExperimentConfig(
+        pulse_count=n, pulse_width_s=T0, radius_mm=R * 1000,
+        thickness_mm=0.5, density=RHO, specific_heat=CP,
+        material="铝", max_cool_wait_s=8.0,
+        pulse_zeros_rel_s=list(zeros),
+        pulse_waits_s=[0.0] + [zeros[i] - zeros[i - 1] for i in range(1, n)],
+        pulse_stable_flags=[True] * n,
+    )
+
+
+print("=" * 72)
+print("[1] 分段：每个单脉冲以自己的零点为 0")
+print("=" * 72)
+t, y, zeros = build_data(2)
+cfg = cfg_for(2, zeros)
+mr = mp.build(cfg, t, y, thermal_fn=ex.compute_thermal)
+check(mr.ok and mr.n == 2, "拆出 2 个单脉冲", f"n={mr.n}")
+check(mr.avg is not None, "给出了平均单峰")
+if mr.n == 2:
+    p1, p2 = mr.pulses
+    check(abs(float(p1.t[0])) < 0.7, "脉冲 1 起点接近 -0.6 s",
+          f"{p1.t[0]:.3f}")
+    check(abs(float(p2.t[0]) + 0.6) < 0.7, "脉冲 2 也带一段自身基线",
+          f"{p2.t[0]:.3f}")
+    # 关键：第二炮的峰也应落在自己的 ~t_peak 处，而不是 (gap + t_peak)
+    check(p2.res.ok and abs(p2.res.peaks[0].t - p1.res.peaks[0].t) < 0.35,
+          "两炮的峰在各自坐标系里位置一致",
+          f"{p1.res.peaks[0].t:.3f} vs {p2.res.peaks[0].t:.3f}"
+          if p1.res.ok and p2.res.ok else "分析失败")
+
+print()
+print("=" * 72)
+print("[2] 各炮 α 都能复原到 40 mm²/s 量级")
+print("=" * 72)
+for p in mr.pulses:
+    a = p.thermal.alpha_mm2_s if p.thermal is not None else float("nan")
+    ok = p.thermal is not None and p.thermal.alpha_ok and abs(a / 40.0 - 1) < 0.25
+    check(ok, f"脉冲 {p.index} 的 α 复原到 25% 内", f"{a:.2f} mm²/s")
+
+print()
+print("=" * 72)
+print("[3] 回温判稳：两条判据必须同时成立")
+print("=" * 72)
+tw = np.linspace(0.0, 1.0, 400)
+# 已回温：贴着基线、极差很小
+flat = 26.5 + np.random.default_rng(1).normal(0, 0.005, tw.size)
+ok, msg = mp.cooling_stable(tw, flat, 26.5)
+check(ok, "平在基线上 → 判稳", msg)
+
+# 还热着但已不涨：绝对值超限，极差很小 → 不该判稳
+hot = 27.2 + np.random.default_rng(2).normal(0, 0.005, tw.size)
+ok, msg = mp.cooling_stable(tw, hot, 26.5)
+check(not ok, "停在高于基线处 → 不判稳（只看稳定性会误判）", msg)
+
+# 正在快速降温、恰好穿过基线：绝对值达标但极差大 → 不该判稳
+fall = 27.0 - 1.0 * tw
+ok, msg = mp.cooling_stable(tw, fall, 26.5)
+check(not ok, "正在降温穿过基线 → 不判稳（只看绝对值会误判）", msg)
+
+print()
+print("=" * 72)
+print("[4] 平均单峰按零点对齐：峰时刻不被抹平")
+print("=" * 72)
+avg = mr.avg
+check(avg is not None and avg.res.ok, "平均曲线可分析")
+if avg is not None and avg.res.ok and mr.n == 2:
+    t1 = mr.pulses[0].res.peaks[0].t
+    t2 = mr.pulses[1].res.peaks[0].t
+    ta = avg.res.peaks[0].t
+    lo, hi = min(t1, t2), max(t1, t2)
+    check(lo - 0.05 <= ta <= hi + 0.05,
+          "平均峰落在两炮峰时刻之间（不是被构造成某一边）",
+          f"avg={ta:.3f}, 区间 [{lo:.3f}, {hi:.3f}]")
+    # 按峰对齐时平均峰会等于两者共同值；这里两炮峰几乎相同，
+    # 所以真正能区分的是"平均峰 ≈ 各自峰"而不是"平均峰 = 峰值平移后"
+    check(abs(ta - (t1 + t2) / 2) < 0.15, "平均峰接近两炮峰的中点",
+          f"{ta:.3f} vs {(t1 + t2) / 2:.3f}")
+
+print()
+print("=" * 72)
+print("[5] 全窗口页不给 α/k")
+print("=" * 72)
+check(mr.full.ok, "全窗口分析成功")
+from lfa.result_window import ResultWindow            # noqa: E402
+from PySide6.QtWidgets import QApplication             # noqa: E402
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+app = QApplication.instance() or QApplication(sys.argv)
+w = ResultWindow(t, y, cfg, mr.full, unit="C")
+w.show()
+app.processEvents()
+check(len(w.pages) == 4, "2 炮 → 4 页（全窗口 + 2 炮 + 平均）",
+      f"{len(w.pages)}")
+check(w.pages[0].thermal is None, "第 1 页（全窗口）不计算 α/k")
+check(all(p.thermal is not None for p in w.pages[1:]), "后续页都有 α/k")
+check("不计算 α/k" in w.lbl_thermal.text(), "全窗口页左栏写明了原因",
+      w.lbl_thermal.text()[:40].replace("\n", " "))
+
+# 切页：左栏与数据都要跟着变
+w._apply_page(2)
+app.processEvents()
+check(w.page_idx == 2, "切到第 3 页（脉冲 2）")
+check(abs(float(w.t[0]) + 0.6) < 0.8, "第 3 页的时间轴以自己的零点为 0",
+      f"{w.t[0]:.3f}")
+check("脉冲" in w.cb_page.currentText(), "下拉框标题同步",
+      w.cb_page.currentText())
+w.close()
+app.processEvents()
+
+print()
+print("=" * 72)
+print("[6] 导出：页面文件与页面数一一对应")
+print("=" * 72)
+from lfa.result_export import export_multi            # noqa: E402
+out = os.path.join(tempfile.gettempdir(), "_lfa_multi_check.zip")
+if os.path.exists(out):
+    os.remove(out)
+export_multi(out, cfg, mr.pulses, mr.avg, mr.full, t, y, "C",
+             smooth_level=0.5, baseline_c=mr.baseline_c)
+with zipfile.ZipFile(out) as z:
+    names = [n.split("/")[-1] for n in z.namelist()]
+    cfgj = json.loads(next(z.read(n) for n in z.namelist()
+                           if n.endswith("config.json")))
+    md = next(z.read(n).decode("utf-8") for n in z.namelist()
+              if n.endswith("实验结论.md"))
+print("  包内：", sorted(names))
+for want in ("page1_full.png", "page1_full.csv",
+             "page2_pulse1.png", "page2_pulse1.csv",
+             "page3_pulse2.png", "page3_pulse2.csv",
+             "page4_average.png", "page4_average.csv",
+             "config.json", "实验结论.md"):
+    check(want in names, f"包含 {want}")
+
+check(cfgj["format"] == "lfa-result-multi/1", "config.json 有格式标识")
+check(cfgj["multipulse"]["n_pulses"] == 2, "config 记了炮数")
+check(cfgj["pages"]["full"]["thermal"] is None, "config 里全窗口页无 thermal")
+check(len(cfgj["pages"]["pulses"]) == 2, "config 里有两炮的记录")
+check("## 各炮时序" in md and "## 平均单峰" in md, "结论含时序与平均两节")
+check("按**各自零点**对齐" in md, "结论说明了平均的对齐方式")
+check("不计算 α/k" in md, "结论写明全窗口不算 α/k")
+
+print()
+if _fail:
+    print(f"失败 {len(_fail)} 项：" + "、".join(_fail))
+    sys.exit(1)
+print("全部通过")

@@ -15,18 +15,20 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QCheckBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSlider, QVBoxLayout,
-    QWidget,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSlider,
+    QVBoxLayout, QWidget,
 )
 
 from . import experiment as ex
+from . import multipulse as mp_mod
 from . import theory
 from .experiment import AnalysisResult, ExperimentConfig
 from .store import envelope
@@ -49,6 +51,27 @@ DEFAULT_SMOOTH = 0.5
 SHOW_YELLOW_WARN = False
 
 
+@dataclass
+class PageView:
+    """结果窗口的一页：一段数据 + 它的分析结果 + 热物性（可为 None）。
+
+    多脉冲时页面为「全窗口 / 脉冲 1 … 脉冲 n / 平均单峰」。
+    单脉冲时只有一页，页面切换控件隐藏，行为与旧版完全一致。
+    """
+
+    title: str
+    t: object
+    temp: object
+    res: AnalysisResult
+    thermal: object = None
+    #: 全窗口页不计算 α/k（含回温段，二维线源模型不适用）
+    full_view: bool = False
+    #: 平均页
+    is_avg: bool = False
+    #: 该页对应的脉冲序号（1 起）；全窗口与平均页为 0
+    pulse_index: int = 0
+
+
 class ResultWindow(QMainWindow):
     """单次实验的结果查看窗口。关闭前主界面不允许再次开始实验。"""
 
@@ -64,28 +87,100 @@ class ResultWindow(QMainWindow):
         self.t_all = np.asarray(t, dtype=np.float64)
         self.temp_all = np.asarray(temp_c, dtype=np.float64)
         self.cfg = cfg
-        self.res = res
         self.unit = unit
         self.device_note = device_note
+        self.multi: mp_mod.MultiResult | None = None
+        self.pages: list[PageView] = []
 
-        # 只保留展示窗口内的数据；异常时展示全部
+        self._build_pages(res)
+        # 当前页的数据（page 0）；_apply_page 会再设一次，这里先给个有效初值
+        p0 = self.pages[0]
+        self.t = np.asarray(p0.t, dtype=np.float64)
+        self.temp = np.asarray(p0.temp, dtype=np.float64)
+        self.res = p0.res
+        self.thermal = p0.thermal
+        self._smooth_disp = np.asarray(c_to_unit(self.temp, self.unit),
+                                       dtype=float)
+
+        self._build_ui()
+        self._apply_page(0)
+
+    # ---------------- 分页 ----------------
+    def _build_pages(self, res: AnalysisResult) -> None:
+        """把一次实验整理成若干可切换的页面。
+
+        单脉冲：只有一页，套用旧逻辑（截取 + 单脉冲分析 + 热物性）。
+        多脉冲：全窗口 1 页 + 每个单脉冲 1 页 + 平均单峰 1 页。
+        全窗口页**不计算** α/k——它含回温段，二维线源模型只描述一次脉冲。
+        """
+        n = max(1, int(self.cfg.pulse_count))
+        if n <= 1:
+            win = self._window_of(res)
+            self.pages = [PageView(
+                title="单脉冲",
+                t=win[0], temp=win[1], res=res,
+                thermal=self._compute_thermal(), pulse_index=1)]
+            return
+
+        built = mp_mod.build(self.cfg, self.t_all, self.temp_all,
+                             thermal_fn=ex.compute_thermal)
+        self.multi = built
+        if not built.ok or built.n < 2 or built.avg is None:
+            # 拆分失败：退回单页全窗口展示，异常原因如实写在左栏
+            win = self._window_of(res)
+            self.pages = [PageView(
+                title="全窗口（未能拆分）", t=win[0], temp=win[1], res=res,
+                thermal=None, full_view=True)]
+            return
+
+        full = built.full if built.full is not None else res
+        fwin = self._window_of(full)
+        pages = [PageView(
+            title="全窗口", t=fwin[0], temp=fwin[1], res=full,
+            thermal=None, full_view=True)]
+
+        for p in built.pulses:
+            pages.append(PageView(
+                title=p.label, t=p.t, temp=p.temp, res=p.res,
+                thermal=p.thermal, pulse_index=p.index))
+        if built.avg is not None:
+            pages.append(PageView(
+                title=f"平均单峰（{built.n} 次）",
+                t=built.avg.t, temp=built.avg.temp, res=built.avg.res,
+                thermal=built.avg.thermal, is_avg=True))
+        self.pages = pages
+
+    def _window_of(self, res: AnalysisResult):
+        """按分析结果的展示窗口切一刀；无窗口时返回全段。"""
         if res.window is not None:
             lo, hi = res.window
             keep = (self.t_all >= lo) & (self.t_all <= hi)
-        else:
-            keep = np.ones(self.t_all.size, dtype=bool)
-        self.t = self.t_all[keep]
-        self.temp = self.temp_all[keep]
-        #: 与 ``self.t`` 等长的、当前平滑度下的显示曲线（单位已换算）。
-        #: 峰点/拟合峰标注的纵坐标都从这里插值，标记点因此永远落在线上。
-        self._smooth_disp = np.asarray(c_to_unit(self.temp, self.unit), dtype=float)
+            if int(keep.sum()) > 2:
+                return self.t_all[keep], self.temp_all[keep]
+        return self.t_all, self.temp_all
 
-        # 热物性：用**未截取**的全段数据算（截取只影响显示，不该影响
-        # 峰时刻与基线的求解——截窗口是按峰定的，用它算峰会自我实现）。
-        self.thermal = self._compute_thermal()
-
-        self._build_ui()
+    def _apply_page(self, idx: int) -> None:
+        """切到第 ``idx`` 页：换数据、换左栏、重画。"""
+        if not self.pages:
+            return
+        idx = max(0, min(int(idx), len(self.pages) - 1))
+        self.page_idx = idx
+        page = self.pages[idx]
+        self.t = np.asarray(page.t, dtype=np.float64)
+        self.temp = np.asarray(page.temp, dtype=np.float64)
+        self.res = page.res
+        self.thermal = page.thermal
+        self._smooth_disp = np.asarray(c_to_unit(self.temp, self.unit),
+                                       dtype=float)
+        if hasattr(self, "cb_page"):
+            self.cb_page.blockSignals(True)
+            self.cb_page.setCurrentIndex(idx)
+            self.cb_page.blockSignals(False)
         self._redraw()
+
+    def _on_page_changed(self, idx: int) -> None:
+        if idx != getattr(self, "page_idx", 0):
+            self._apply_page(idx)
 
     def _compute_thermal(self) -> theory.ThermalResult:
         """调用二维线源模型。任何异常都不许把窗口打死。"""
@@ -103,6 +198,22 @@ class ResultWindow(QMainWindow):
         panel.setMinimumWidth(250)
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(0, 0, 0, 0)
+
+        # 页面切换（多脉冲才显示）
+        if len(self.pages) > 1:
+            gb_page = QGroupBox("结果页面")
+            f_page = QFormLayout(gb_page)
+            self.cb_page = QComboBox()
+            for p in self.pages:
+                self.cb_page.addItem(p.title)
+            self.cb_page.setToolTip(
+                "多脉冲 = 重复单脉冲。\n"
+                "全窗口：整段曲线（含回温等待），只展示不计算 α/k；\n"
+                "脉冲 n：第 n 炮按单脉冲逻辑截取并计算；\n"
+                "平均单峰：各炮按零点对齐后逐点平均。")
+            f_page.addRow(self.cb_page)
+            pl.addWidget(gb_page)
+            self.cb_page.currentIndexChanged.connect(self._on_page_changed)
 
         # 实验信息
         gb_info = QGroupBox("实验配置")
@@ -246,6 +357,20 @@ class ResultWindow(QMainWindow):
         再把它打开——那时黄色才真正代表"这次比平时差"。
         """
         r = self.thermal
+        if r is None:
+            # 全窗口页（多脉冲）不计算 α/k：含回温等待段，二维线源模型
+            # 描述的是**一次脉冲**的响应，套到多峰长记录上没有依据。
+            # 注意不要在这里 uncheck「叠加模型曲线」：那等于说"这条曲线
+            # 没有模型"，而实际上只是这一页不算。切到单脉冲页时勾选状态
+            # 应保持用户原来的选择。
+            self.lbl_thermal.setText(
+                "多脉冲全窗口：不计算 α/k。\n"
+                "二维线源模型只描述一次脉冲的响应；这里含各炮之间的"
+                "回温等待段。\n"
+                "请切换到「脉冲 n」页看各自的 α/k，或看「平均单峰」页。")
+            self.lbl_thermal.setStyleSheet("")
+            self.chk_fit.setEnabled(False)
+            return
         if not r.ok:
             # 红色：算不出来。逻辑与配色都不受 SHOW_YELLOW_WARN 影响。
             self.lbl_thermal.setText(f"⚠ 无法计算\n{r.reason}")
@@ -331,6 +456,9 @@ class ResultWindow(QMainWindow):
         数据时间范围内的部分；幅度直接取拟合的 amp，不再二次缩放——
         一旦缩放就变成"事后凑"，看不出形状差异。
         """
+        if self.thermal is None:
+            self._fit_curve.setData([], [])
+            return
         f = self.thermal.fit
         if not (self.chk_fit.isChecked() and f.ok and self.t.size > 2):
             self._fit_curve.setData([], [])
@@ -475,6 +603,8 @@ class ResultWindow(QMainWindow):
         ``fit.t_peak_model`` 只对**第一个**脉冲有意义：它是整条曲线的模型峰，
         多脉冲时模型只描述单脉冲，后面几个脉冲的峰不适用。
         """
+        if self.thermal is None:
+            return None
         f = self.thermal.fit
         if not (f.ok and f.t_peak_model > 0 and self.t.size > 2):
             return None
@@ -551,7 +681,7 @@ class ResultWindow(QMainWindow):
 
     # ---------------- 导出 ----------------
     def _export(self) -> None:
-        from .result_export import export_result
+        from .result_export import export_multi, export_result
 
         data_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
@@ -563,12 +693,20 @@ class ResultWindow(QMainWindow):
             return
         if not path.lower().endswith(".zip"):
             path += ".zip"
+        smooth = self.sl_smooth.value() / 100.0
         try:
-            out = export_result(
-                path, self.cfg, self.res, self.t_all, self.temp_all,
-                self.unit, self.device_note,
-                smooth_level=self.sl_smooth.value() / 100.0,
-                thermal=self.thermal)
+            if self.multi is not None and self.multi.ok and len(self.pages) > 1:
+                # 多脉冲：按页面产出各自的 png/csv，另有一份总配置与总述
+                out = export_multi(
+                    path, self.cfg, self.multi.pulses, self.multi.avg,
+                    self.multi.full, self.t_all, self.temp_all,
+                    self.unit, self.device_note,
+                    smooth_level=smooth, baseline_c=self.multi.baseline_c)
+            else:
+                out = export_result(
+                    path, self.cfg, self.res, self.t_all, self.temp_all,
+                    self.unit, self.device_note,
+                    smooth_level=smooth, thermal=self.thermal)
         except Exception as exc:                                    # noqa: BLE001
             QMessageBox.critical(self, "导出失败", str(exc))
             return

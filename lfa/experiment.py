@@ -140,7 +140,28 @@ class ExperimentConfig:
     start_delay_s: float = 0.0
 
     # 激光触发（电磁铁遮挡）信息
-    pulse_gap_s: float = 1.0                 # 多脉冲时相邻脉冲之间的断电间隔 s
+    #: 多脉冲时「等到回温并稳定」的**上限**（s）。判稳成功会立刻打下一炮，
+    #: 不会等满这么久；超时仍未回温就强制开炮，并在结论里标注未回温。
+    #: 语义变更（2026-12）：原来叫「脉冲间隔」，是固定等待时长。
+    max_cool_wait_s: float = 60.0
+    #: 判稳阈值：最近窗口内相对基线允许的偏差（°C）。
+    cool_tol_abs_c: float = 0.2
+    #: 判稳阈值：最近窗口内允许的温度极差（°C）。
+    cool_tol_span_c: float = 0.05
+    #: 判稳观察窗口长度（s）。
+    cool_window_s: float = 1.0
+
+    # 以下由程序填写：多脉冲的实际时序
+    #: 各脉冲零点，**相对第一个零点**（s）。长度 = 实际打出的脉冲数。
+    pulse_zeros_rel_s: list[float] = field(default_factory=list)
+    #: 各脉冲开炮前是否判定已回温（True=判稳成功，False=等超时强制开炮）。
+    pulse_stable_flags: list[bool] = field(default_factory=list)
+    #: 各脉冲与上一炮的间隔（s）。第一个为 0。
+    pulse_waits_s: list[float] = field(default_factory=list)
+    #: 本实验的基线温度 °C（第一炮前的预采集段）。多脉冲判回温以它为参照，
+    #: 结果页也用它画「基线」参考线。
+    baseline_c: float = 0.0
+
     trigger_port: str = ""                   # 电磁铁所在串口
     trigger_offset_ms: float = 0.0           # 板载时钟与电脑单调时钟的偏差
     trigger_uncertainty_ms: float = 0.0      # 零点估计的不确定度
@@ -172,7 +193,11 @@ class ExperimentConfig:
         ]
         if self.pulse_count > 1:
             i = next(k for k, s in enumerate(lines) if s.startswith("脉冲："))
-            lines.insert(i + 1, f"脉冲间隔：{self.pulse_gap_s:g} s")
+            lines.insert(i + 1, f"最长等待：{self.max_cool_wait_s:g} s"
+                                f"（回温判稳即开下一炮）")
+            lines.insert(i + 2, f"判稳阈值：±{self.cool_tol_abs_c:g} °C，"
+                                f"{self.cool_window_s:g} s 内极差 "
+                                f"≤{self.cool_tol_span_c:g} °C")
         if self.start_delay_s < 0:
             lines.append(f"零点前基线：{-self.start_delay_s * 1000:.0f} ms")
         elif self.start_delay_s > 0:
@@ -289,6 +314,9 @@ class AnalysisResult:
     noise_c: float = 0.0          # 单点噪声 σ（°C）
     rise_snr: float = 0.0         # 温升相当于多少倍噪声 σ
     t_b: float = 0.0              # 结束实验时刻（人工设定，通常偏晚）
+    #: 配置了 n 个脉冲但只识别到 m 个峰时的差额（m < n）。多脉冲下
+    #: 某炮没打出温升不再整体判异常，差额如实记在这里。
+    missing_pulses: int = 0
 
     @property
     def truncated(self) -> bool:
@@ -696,11 +724,27 @@ def analyze(t: np.ndarray, temp: np.ndarray,
                 f"正式测量请让样品先被加热。")
             return res
 
-    if len(peaks) < count:
+    if not peaks:
+        res.ok = False
+        res.reason = (f"配置了 {count} 个脉冲，但没有识别到任何温度峰")
+        return res
+
+    # 峰数少于脉冲数：要看有没有「实际打了几炮」的记录。
+    #
+    #   * 逐炮记录（多脉冲新流程）：实际炮数 ≤ 识别峰数 → 正常，可能中途
+    #     结束；只在两边相等时才算「都打到了」。
+    #   * 没有逐炮记录（老数据、或单脉冲语义靠固件连发）：配了 N 炮却只
+    #     看见 m 个峰就是异常，必须拒绝——否则「只挡住了辐射、根本没打够
+    #     炮」会被当成实验成功（tools/waveform_check 的 C 组用例守着这条）。
+    actual = len(cfg.pulse_zeros_rel_s) if cfg.pulse_zeros_rel_s else 0
+    if count > 1 and len(peaks) < (actual or count):
         res.ok = False
         res.peaks = peaks
         res.reason = (f"配置了 {count} 个脉冲，但只识别到 {len(peaks)} 个温度峰")
         return res
+
+    # 逐炮记录显示确实少打了几炮：如实记下差额，不整体判死。
+    res.missing_pulses = max(0, count - len(peaks))
 
     res.peaks = peaks
 
@@ -818,7 +862,9 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
         f"| 脉冲数 | {cfg.pulse_count} |",
     ]
     if cfg.pulse_count > 1:
-        lines.append(f"| 脉冲间隔 | {cfg.pulse_gap_s:g} s |")
+        lines.append(f"| 最长等待 | {cfg.max_cool_wait_s:g} s（回温判稳即开下一炮） |")
+        lines.append(f"| 判稳阈值 | ±{cfg.cool_tol_abs_c:g} °C，"
+                     f"{cfg.cool_window_s:g} s 内极差 ≤{cfg.cool_tol_span_c:g} °C |")
 
     lines += [
         "",
