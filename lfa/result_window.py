@@ -140,13 +140,16 @@ class ResultWindow(QMainWindow):
             thermal=None, full_view=True)]
 
         for p in built.pulses:
+            pt, ptemp = ex.clip_window(p.t, p.temp, p.res)
             pages.append(PageView(
-                title=p.label, t=p.t, temp=p.temp, res=p.res,
+                title=p.label, t=pt, temp=ptemp, res=p.res,
                 thermal=p.thermal, pulse_index=p.index))
         if built.avg is not None:
+            at, atemp = ex.clip_window(built.avg.t, built.avg.temp,
+                                       built.avg.res)
             pages.append(PageView(
                 title=f"平均单峰（{built.n} 次）",
-                t=built.avg.t, temp=built.avg.temp, res=built.avg.res,
+                t=at, temp=atemp, res=built.avg.res,
                 thermal=built.avg.thermal, is_avg=True))
         self.pages = pages
 

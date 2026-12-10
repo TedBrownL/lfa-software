@@ -186,10 +186,35 @@ check("不计算 α/k" in w.lbl_thermal.text(), "全窗口页左栏写明了原�
 w._apply_page(2)
 app.processEvents()
 check(w.page_idx == 2, "切到第 3 页（脉冲 2）")
-check(abs(float(w.t[0]) + 0.6) < 0.8, "第 3 页的时间轴以自己的零点为 0",
+check(abs(float(w.t[0])) < 0.3, "第 3 页的时间轴以自己的零点为 0",
       f"{w.t[0]:.3f}")
 check("脉冲" in w.cb_page.currentText(), "下拉框标题同步",
       w.cb_page.currentText())
+
+# 每一页展示的数据范围必须等于该页自己的 res.window。
+# 旧缺陷：分段给出的是整段片段（含脉冲前基线与回温段，脉冲 1 那条长达
+# 14.6 s），单脉冲页直接用它当数据，于是时间轴远长于 4:1 规定的窗口，
+# 界面上写着 4:1 却显示 5.25:1。
+for _i in range(len(w.pages)):
+    w._apply_page(_i)
+    app.processEvents()
+    _pg = w.pages[_i]
+    _lo, _hi = _pg.res.window
+    # window 是按公式解析算出的时刻，不一定正好落在采样点上，容差取两个采样间隔
+    _dt = float(np.median(np.diff(w.t))) if w.t.size > 2 else 1e-3
+    check(abs(float(w.t[0]) - _lo) <= 2 * _dt
+          and abs(float(w.t[-1]) - _hi) <= 2 * _dt,
+          f"第 {_i + 1} 页时间轴 == res.window",
+          f"[{w.t[0]:.4f},{w.t[-1]:.4f}] vs [{_lo:.4f},{_hi:.4f}]")
+    if _pg.full_view or len(_pg.res.intervals) != 2:
+        continue
+    _a, _b = _pg.res.intervals
+    _da, _db = _a.t1 - _a.t0, _b.t1 - _b.t0
+    check(_db > 0 and abs(_da / _db - 4.0) < 0.02,
+          f"第 {_i + 1} 页标注区间 AM₁:M₁B′ = 4:1",
+          f"{_da:.4f}:{_db:.4f} = {_da / _db:.3f}:1")
+w._apply_page(0)
+app.processEvents()
 w.close()
 app.processEvents()
 
@@ -209,6 +234,8 @@ with zipfile.ZipFile(out) as z:
                            if n.endswith("config.json")))
     md = next(z.read(n).decode("utf-8") for n in z.namelist()
               if n.endswith("实验结论.md"))
+    pcs = {n.split("/")[-1]: z.read(n) for n in z.namelist()
+           if n.endswith(".csv")}
 print("  包内：", sorted(names))
 for want in ("page1_full.png", "page1_full.csv",
              "page2_pulse1.png", "page2_pulse1.csv",
@@ -218,6 +245,22 @@ for want in ("page1_full.png", "page1_full.csv",
     check(want in names, f"包含 {want}")
 
 check(cfgj["format"] == "lfa-result-multi/1", "config.json 有格式标识")
+# 各页 CSV 的数据范围必须等于该页 res.window：导出与界面必须是同一个窗口，
+# 否则结论里写 4:1、导出的 csv 却是 14.6 s 的整段片段。
+for _i, _p in enumerate(mr.pulses, 2):
+    _raw = pcs[f"page{_i}_pulse{_i - 1}.csv"]
+    _tv = []
+    for _ln in _raw.decode("utf-8").splitlines():
+        _f = _ln.split(",")[0].strip().lstrip("\ufeff")
+        try:
+            _tv.append(float(_f))
+        except ValueError:
+            continue                      # 注释行与列名行
+    _t0, _t1 = _tv[0], _tv[-1]
+    _lo, _hi = _p.res.window
+    check(abs(_t0 - _lo) < 0.01 and abs(_t1 - _hi) < 0.01,
+          f"page{_i} 的 CSV 是窗口内数据（不是整段片段）",
+          f"[{_t0:.4f},{_t1:.4f}] vs [{_lo:.4f},{_hi:.4f}]")
 check(cfgj["multipulse"]["n_pulses"] == 2, "config 记了炮数")
 check(cfgj["pages"]["full"]["thermal"] is None, "config 里全窗口页无 thermal")
 check(len(cfgj["pages"]["pulses"]) == 2, "config 里有两炮的记录")

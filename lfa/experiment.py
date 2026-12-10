@@ -831,6 +831,26 @@ def analyze(t: np.ndarray, temp: np.ndarray,
     return res
 
 
+def clip_window(t: np.ndarray, temp: np.ndarray,
+                res: AnalysisResult) -> tuple[np.ndarray, np.ndarray]:
+    """把一段数据切到 ``res.window`` 以内（界面与导出共用）。
+
+    多脉冲分段给出的 ``PulseSegment.t/temp`` 是**整段片段**：前面带脉冲前
+    基线、后面带回温尾巴（实测第一炮长达 14.6 s）。直接拿它当某页的曲线，
+    时间轴就远超 4:1 规定的读图窗口——界面上写着 4:1 却显示 5.25:1。
+    ``multipulse.build()`` 里切不得（``_average()`` 要用完整片段做交集插值），
+    所以只在展示/导出这一步切。
+    """
+    t = np.asarray(t, dtype=np.float64)
+    temp = np.asarray(temp, dtype=np.float64)
+    if res.window is not None:
+        lo, hi = res.window
+        keep = (t >= lo) & (t <= hi)
+        if int(keep.sum()) > 2:
+            return t[keep], temp[keep]
+    return t, temp
+
+
 # --------------------------------------------------------------------------
 # 结论文本
 # --------------------------------------------------------------------------

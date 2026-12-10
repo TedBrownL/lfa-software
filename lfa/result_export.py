@@ -502,20 +502,25 @@ def export_multi(zip_path: str, cfg: ExperimentConfig, pulses: list,
         t_all, temp_all, cfg, "全窗口 A→B 全段（未截取）")))
 
     # ---- 页 2..n+1：各单脉冲 ----
+    # 每炮的 p.t/p.temp 是**整段片段**（含脉冲前基线与回温尾巴）。图和 CSV
+    # 都只该给 res.window 内的数据，否则导出图上时间轴远长于 4:1 窗口，
+    # 与结论里的 AM₁:M₁B′ 对不上。
     for i, p in enumerate(pulses, 1):
-        add_png(f"page{i + 1}_pulse{i}.png", p.t, p.temp, p.res, p.thermal,
+        pt, ptemp = ex.clip_window(p.t, p.temp, p.res)
+        add_png(f"page{i + 1}_pulse{i}.png", pt, ptemp, p.res, p.thermal,
                 f"（脉冲 {i}）")
         entries.append((f"page{i + 1}_pulse{i}.csv", _csv_bytes_multi(
-            p.t, p.temp, cfg,
+            pt, ptemp, cfg,
             f"脉冲 {i}，窗口内数据（时间以本炮零点为 0）")))
 
     # ---- 最后一页：平均单峰 ----
     n_pages = 2 + len(pulses)
     if avg is not None:
-        add_png(f"page{n_pages}_average.png", avg.t, avg.temp, avg.res,
+        at, atemp = ex.clip_window(avg.t, avg.temp, avg.res)
+        add_png(f"page{n_pages}_average.png", at, atemp, avg.res,
                 avg.thermal, "（平均单峰）")
         entries.append((f"page{n_pages}_average.csv", _csv_bytes_multi(
-            avg.t, avg.temp, cfg,
+            at, atemp, cfg,
             f"平均单峰：{len(pulses)} 炮按各自零点对齐后逐点平均")))
 
     json_text = _config_to_json_multi(cfg, full, pulses, avg, unit, baseline_c)
