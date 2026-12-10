@@ -4,7 +4,7 @@
 -----------------------
 多脉冲不再是「连续打 n 炮、间隔固定」，而是**同一个单脉冲实验重复 n 次**：
 
-* 打完一炮后等样品回到环境温度并稳定，再打下一炮；
+* 打完一炮后按**固定间隔**等待，再打下一炮；
 * 每个单脉冲都有自己的时间零点（板载时间戳），彼此独立；
 * 每个单脉冲都用**单脉冲那套**逻辑独立分析（峰值、4:1 截取、α/k）；
 * 另外给出一条「平均单峰」——各单脉冲按**各自零点**对齐后逐点平均。
@@ -31,16 +31,8 @@ import numpy as np
 from .experiment import AnalysisResult, ExperimentConfig
 from .experiment import analyze as analyze_single
 
-#: 「回到常温」的绝对判据：最近窗口内的温度中位数与基线之差（°C）。
-COOL_TOL_ABS_C = 0.2
-#: 「稳定」的判据：最近窗口内的温度极差（°C）。只看绝对值不够——
-#: 样品可能停在比基线高 0.5 °C 的地方不再变化，那时再打一炮就会叠加升温。
-COOL_TOL_SPAN_C = 0.05
-#: 判稳用的观察窗口长度（s）。
-COOL_WINDOW_S = 1.0
-#: 打完一炮后至少等这么久才允许判稳。脉宽内温度还在上升，若不等，
-#: 「极差小」会在升温沿的某个瞬间被误判成稳定。
-MIN_SETTLE_FACTOR = 2.0
+#: 脉冲间隔的默认值（s）。多脉冲按固定间隔执行，不判断是否回温。
+DEFAULT_PULSE_GAP_S = 60.0
 
 
 @dataclass
@@ -53,9 +45,6 @@ class PulseSegment:
     temp: np.ndarray = field(default_factory=lambda: np.zeros(0))
     res: AnalysisResult = field(default_factory=AnalysisResult)
     thermal: object = None             # theory.ThermalResult，延迟计算
-    #: 开炮前是否判定已回温。False 表示等超时了被强制开炮，
-    #: 此时基线可能仍偏高，温升会被低估——必须让用户看到。
-    stable: bool = True
     #: 与上一炮的间隔（s）。第一炮为 0。
     wait_s: float = 0.0
 
@@ -97,7 +86,7 @@ def pulse_zeros(cfg: ExperimentConfig) -> list[float]:
     n = max(1, int(cfg.pulse_count))
     if n == 1:
         return [0.0]
-    gap = max(float(cfg.max_cool_wait_s), 1e-3)
+    gap = max(float(cfg.pulse_gap_s), 1e-3)
     return [i * (float(cfg.pulse_width_s) + gap) for i in range(n)]
 
 
@@ -115,45 +104,6 @@ def baseline_level(t: np.ndarray, temp: np.ndarray) -> float:
         return float(np.median(temp[pre]))
     head = max(10, t.size // 10)
     return float(np.median(temp[:head]))
-
-
-def cooling_stable(t: np.ndarray, temp: np.ndarray, baseline_c: float,
-                   tol_abs: float = COOL_TOL_ABS_C,
-                   tol_span: float = COOL_TOL_SPAN_C,
-                   window_s: float = COOL_WINDOW_S) -> tuple[bool, str]:
-    """最近 ``window_s`` 内是否已回到基线并稳住。
-
-    两条同时成立才算稳定：
-
-    * **绝对值**：窗口内中位数与基线的差在 ``tol_abs`` 内 —— 排除「还热着」；
-    * **稳定性**：窗口内极差在 ``tol_span`` 内 —— 排除「正在快速变温中」。
-
-    只用其中一条都不够：只看绝对值会在降温途中某次恰好穿过基线时误判；
-    只看稳定性会在「停在高于基线处不再变化」时误判。
-    """
-    t = np.asarray(t, dtype=np.float64)
-    temp = np.asarray(temp, dtype=np.float64)
-    if t.size < 20:
-        return False, "数据不足，尚不能判稳"
-    t_end = float(t[-1])
-    m = t >= t_end - float(window_s)
-    n = int(m.sum())
-    if n < 10:
-        return False, f"最近 {window_s:g} s 内只有 {n} 点，尚不能判稳"
-    seg = temp[m]
-    span = float(np.max(seg) - np.min(seg))
-    level = float(np.median(seg))
-    dev = level - float(baseline_c)
-    ok = (span <= tol_span) and (abs(dev) <= tol_abs)
-    msg = (f"最近 {window_s:g} s：极差 {span:.3f} °C"
-           f"（需 ≤{tol_span:g}），相对基线 {dev:+.2f} °C"
-           f"（需 |·|≤{tol_abs:g}）")
-    return ok, msg
-
-
-def min_settle_s(pulse_width_s: float) -> float:
-    """打完一炮后至少等这么久才允许判稳。"""
-    return max(MIN_SETTLE_FACTOR * float(pulse_width_s), 0.5)
 
 
 def _segment_bounds(t: np.ndarray, zeros: list[float],
@@ -200,21 +150,21 @@ def build(cfg: ExperimentConfig, t: np.ndarray, temp: np.ndarray,
 
     zeros = pulse_zeros(cfg)
     if len(zeros) < n:
-        zeros = list(zeros) + [
-            zeros[-1] + (float(cfg.pulse_width_s) + float(cfg.max_cool_wait_s))
-            * (i + 1) for i in range(n - len(zeros))]
+        # 老 zip 或中途结束：按「脉宽 + 固定间隔」补齐缺失的零点
+        step = float(cfg.pulse_width_s) + float(cfg.pulse_gap_s)
+        zeros = list(zeros) + [zeros[-1] + step * k
+                               for k in range(1, n - len(zeros) + 1)]
     zeros = sorted(float(z) for z in zeros[:n])
 
     out.baseline_c = baseline_level(t, temp)
     # 预采集基线长度：第一炮前的那段是真正的环境温度参照，其余脉冲
-    # 用同样的长度向前取——此时样品已被判定回温，那段同样接近环境温度。
+    # 用同样的长度向前取——固定间隔足够长时，那段同样接近环境温度。
     pre0 = max(0.0, -float(t[0]))
     pre_s = min(max(pre0, 0.0), 2.0) if pre0 > 0 else 0.2
     pre_s = max(pre_s, 0.2)
 
     single = _single_cfg(cfg)
     bounds = _segment_bounds(t, zeros, pre_s)
-    flags = list(cfg.pulse_stable_flags or [])
     waits = list(cfg.pulse_waits_s or [])
 
     for i, (lo, hi) in enumerate(bounds):
@@ -227,7 +177,6 @@ def build(cfg: ExperimentConfig, t: np.ndarray, temp: np.ndarray,
         seg = PulseSegment(
             index=i + 1, zero_s=z,
             t=ts - z, temp=ys,
-            stable=(flags[i] if i < len(flags) else True),
             wait_s=(waits[i] if i < len(waits) else 0.0))
         seg.res = analyze_single(seg.t, seg.temp, single)
         if thermal_fn is not None:

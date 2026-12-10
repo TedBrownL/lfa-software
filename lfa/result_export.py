@@ -620,13 +620,12 @@ def _config_to_json_multi(cfg: ExperimentConfig, full, pulses: list, avg,
             "n_pulses": len(pulses),
             "zeros_rel_s": [float(z) for z in (cfg.pulse_zeros_rel_s or [])],
             "waits_s": [float(w) for w in (cfg.pulse_waits_s or [])],
-            "stable_flags": [bool(b) for b in (cfg.pulse_stable_flags or [])],
         },
         "pages": {
             "full": {"analysis": _analysis_dict(full), "thermal": None},
             "pulses": [
                 {"index": p.index, "zero_s": p.zero_s,
-                 "wait_s": p.wait_s, "stable": p.stable,
+                 "wait_s": p.wait_s,
                  "analysis": _analysis_dict(p.res),
                  "thermal": _thermal_dict(p.thermal)}
                 for p in pulses
@@ -648,8 +647,8 @@ def _conclusion_multi(cfg: ExperimentConfig, full, pulses: list, avg,
     out = [
         "# LFA 变温导热系数测量 — 多脉冲结果",
         "",
-        f"本次实验以**重复单脉冲**的方式打了 {n} 炮：每打完一炮等样品回到"
-        f"基线并稳定，再打下一炮。各炮按各自的时间零点独立分析。",
+        f"本次实验以**重复单脉冲**的方式打了 {n} 炮：相邻两炮按固定间隔"
+        f"{cfg.pulse_gap_s:g} s 执行。各炮按各自的时间零点独立分析。",
         "",
         "## 实验配置",
         "",
@@ -664,25 +663,18 @@ def _conclusion_multi(cfg: ExperimentConfig, full, pulses: list, avg,
         f"| 激光功率 | {cfg.laser_power_w:g} W（仅记录） |",
         f"| 激光脉宽 | {cfg.pulse_width_s:g} s |",
         f"| 脉冲数 | {n} |",
-        f"| 最长等待 | {cfg.max_cool_wait_s:g} s |",
-        f"| 判稳阈值 | ±{cfg.cool_tol_abs_c:g} °C，"
-        f"{cfg.cool_window_s:g} s 内极差 ≤{cfg.cool_tol_span_c:g} °C |",
+        f"| 脉冲间隔 | {cfg.pulse_gap_s:g} s（固定） |",
         f"| 冷态基线 | {baseline_c + t_off:.3f} {usym} |",
         f"| 开始 | {cfg.started_at or '—'} |",
         f"| 结束 | {cfg.ended_at or '—'} |",
         "",
         "## 各炮时序",
         "",
-        "| 炮 | 零点（相对第 1 炮） | 与上一炮间隔 | 开炮前回温 |",
-        "| --- | --- | --- | --- |",
+        "| 炮 | 零点（相对第 1 炮） | 与上一炮间隔 |",
+        "| --- | --- | --- |",
     ]
     for p in pulses:
-        stable = "✓ 已判稳" if p.stable else "⚠ 未回温（超时强制开炮）"
-        out.append(f"| {p.index} | {p.zero_s:.3f} s | "
-                   f"{p.wait_s:.2f} s | {stable} |")
-    if not all(p.stable for p in pulses[1:]):
-        out += ["", "> ⚠ 有炮次在样品未回温时强制开出，该炮的基线偏高，"
-                    "温升会被低估；α/k 应以回温充分的炮次为准。"]
+        out.append(f"| {p.index} | {p.zero_s:.3f} s | {p.wait_s:.2f} s |")
 
     out += ["", "## 全窗口概览", ""]
     if full.ok:

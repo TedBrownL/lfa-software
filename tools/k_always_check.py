@@ -38,9 +38,13 @@ def check(cond, name, detail=""):
 
 
 def load(zp):
+    """读原始数据段。单脉冲包叫 raw_AB.csv，多脉冲包叫 page1_full.csv。"""
     with zipfile.ZipFile(zp) as z:
-        raw = next(z.read(n).decode("utf-8-sig") for n in z.namelist()
-                   if n.endswith("raw_AB.csv"))
+        names = z.namelist()
+        cand = [n for n in names if n.endswith("raw_AB.csv")] or                [n for n in names if n.endswith("page1_full.csv")]
+        if not cand:
+            raise RuntimeError(f"{os.path.basename(zp)} 里没有原始数据 csv")
+        raw = z.read(cand[0]).decode("utf-8-sig")
         c = json.loads(next(z.read(n) for n in z.namelist()
                             if n.endswith("config.json")))["config"]
     rows = [ln for ln in raw.splitlines()

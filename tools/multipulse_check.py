@@ -88,10 +88,9 @@ def cfg_for(n: int, zeros: list[float]) -> ExperimentConfig:
     return ExperimentConfig(
         pulse_count=n, pulse_width_s=T0, radius_mm=R * 1000,
         thickness_mm=0.5, density=RHO, specific_heat=CP,
-        material="铝", max_cool_wait_s=8.0,
+        material="铝", pulse_gap_s=8.0,
         pulse_zeros_rel_s=list(zeros),
         pulse_waits_s=[0.0] + [zeros[i] - zeros[i - 1] for i in range(1, n)],
-        pulse_stable_flags=[True] * n,
     )
 
 
@@ -126,27 +125,7 @@ for p in mr.pulses:
 
 print()
 print("=" * 72)
-print("[3] 回温判稳：两条判据必须同时成立")
-print("=" * 72)
-tw = np.linspace(0.0, 1.0, 400)
-# 已回温：贴着基线、极差很小
-flat = 26.5 + np.random.default_rng(1).normal(0, 0.005, tw.size)
-ok, msg = mp.cooling_stable(tw, flat, 26.5)
-check(ok, "平在基线上 → 判稳", msg)
-
-# 还热着但已不涨：绝对值超限，极差很小 → 不该判稳
-hot = 27.2 + np.random.default_rng(2).normal(0, 0.005, tw.size)
-ok, msg = mp.cooling_stable(tw, hot, 26.5)
-check(not ok, "停在高于基线处 → 不判稳（只看稳定性会误判）", msg)
-
-# 正在快速降温、恰好穿过基线：绝对值达标但极差大 → 不该判稳
-fall = 27.0 - 1.0 * tw
-ok, msg = mp.cooling_stable(tw, fall, 26.5)
-check(not ok, "正在降温穿过基线 → 不判稳（只看绝对值会误判）", msg)
-
-print()
-print("=" * 72)
-print("[4] 平均单峰按零点对齐：峰时刻不被抹平")
+print("[3] 平均单峰按零点对齐：峰时刻不被抹平")
 print("=" * 72)
 avg = mr.avg
 check(avg is not None and avg.res.ok, "平均曲线可分析")
@@ -165,7 +144,7 @@ if avg is not None and avg.res.ok and mr.n == 2:
 
 print()
 print("=" * 72)
-print("[5] 全窗口页不给 α/k")
+print("[4] 全窗口页不给 α/k")
 print("=" * 72)
 check(mr.full.ok, "全窗口分析成功")
 from lfa.result_window import ResultWindow            # noqa: E402
@@ -220,7 +199,7 @@ app.processEvents()
 
 print()
 print("=" * 72)
-print("[6] 导出：页面文件与页面数一一对应")
+print("[5] 导出：页面文件与页面数一一对应")
 print("=" * 72)
 from lfa.result_export import export_multi            # noqa: E402
 out = os.path.join(tempfile.gettempdir(), "_lfa_multi_check.zip")
@@ -270,7 +249,7 @@ check("不计算 α/k" in md, "结论写明全窗口不算 α/k")
 
 print()
 print("=" * 72)
-print("[7] 大炮数（13 炮）：页数、下标标注、导出不截断")
+print("[6] 大炮数（13 炮）：页数、下标标注、导出不截断")
 print("=" * 72)
 # 只测 2 炮是不够的：多位数下标与"标注条数上限"这两类缺陷，炮数小的时候
 # 根本走不到。13 炮是最坏情形里最小的一个（M₁₀ 起就是两位数下标）。

@@ -173,26 +173,17 @@ class ExperimentConfig:
     start_delay_s: float = 0.0
 
     # 激光触发（电磁铁遮挡）信息
-    #: 多脉冲时「等到回温并稳定」的**上限**（s）。判稳成功会立刻打下一炮，
-    #: 不会等满这么久；超时仍未回温就强制开炮，并在结论里标注未回温。
-    #: 语义变更（2026-12）：原来叫「脉冲间隔」，是固定等待时长。
-    max_cool_wait_s: float = 60.0
-    #: 判稳阈值：最近窗口内相对基线允许的偏差（°C）。
-    cool_tol_abs_c: float = 0.2
-    #: 判稳阈值：最近窗口内允许的温度极差（°C）。
-    cool_tol_span_c: float = 0.05
-    #: 判稳观察窗口长度（s）。
-    cool_window_s: float = 1.0
+    #: 多脉冲时相邻两炮的间隔（s）。固定值，到点即打下一炮。
+    #: 软件不判断样品是否回温：测温仪的输出分辨率（0.1~0.2 °C）高于回温
+    #: 判据所需的精度，判稳结果只反映量化噪声。间隔取足够长以确保回温。
+    pulse_gap_s: float = 60.0
 
     # 以下由程序填写：多脉冲的实际时序
     #: 各脉冲零点，**相对第一个零点**（s）。长度 = 实际打出的脉冲数。
     pulse_zeros_rel_s: list[float] = field(default_factory=list)
-    #: 各脉冲开炮前是否判定已回温（True=判稳成功，False=等超时强制开炮）。
-    pulse_stable_flags: list[bool] = field(default_factory=list)
     #: 各脉冲与上一炮的间隔（s）。第一个为 0。
     pulse_waits_s: list[float] = field(default_factory=list)
-    #: 本实验的基线温度 °C（第一炮前的预采集段）。多脉冲判回温以它为参照，
-    #: 结果页也用它画「基线」参考线。
+    #: 本实验的基线温度 °C（第一炮前的预采集段）。结果页用它画参考线。
     baseline_c: float = 0.0
 
     trigger_port: str = ""                   # 电磁铁所在串口
@@ -226,11 +217,7 @@ class ExperimentConfig:
         ]
         if self.pulse_count > 1:
             i = next(k for k, s in enumerate(lines) if s.startswith("脉冲："))
-            lines.insert(i + 1, f"最长等待：{self.max_cool_wait_s:g} s"
-                                f"（回温判稳即开下一炮）")
-            lines.insert(i + 2, f"判稳阈值：±{self.cool_tol_abs_c:g} °C，"
-                                f"{self.cool_window_s:g} s 内极差 "
-                                f"≤{self.cool_tol_span_c:g} °C")
+            lines.insert(i + 1, f"脉冲间隔：{self.pulse_gap_s:g} s（固定）")
         if self.start_delay_s < 0:
             lines.append(f"零点前基线：{-self.start_delay_s * 1000:.0f} ms")
         elif self.start_delay_s > 0:
@@ -915,9 +902,7 @@ def build_conclusion(cfg: ExperimentConfig, res: AnalysisResult,
         f"| 脉冲数 | {cfg.pulse_count} |",
     ]
     if cfg.pulse_count > 1:
-        lines.append(f"| 最长等待 | {cfg.max_cool_wait_s:g} s（回温判稳即开下一炮） |")
-        lines.append(f"| 判稳阈值 | ±{cfg.cool_tol_abs_c:g} °C，"
-                     f"{cfg.cool_window_s:g} s 内极差 ≤{cfg.cool_tol_span_c:g} °C |")
+        lines.append(f"| 脉冲间隔 | {cfg.pulse_gap_s:g} s（固定） |")
 
     lines += [
         "",
