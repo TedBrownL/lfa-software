@@ -189,6 +189,12 @@ for _i in range(len(w.pages)):
         continue
     _a, _b = _pg.res.intervals
     _da, _db = _a.t1 - _a.t0, _b.t1 - _b.t0
+    # B′ 落在数据之外时被钳到结束时刻，比例本来就不是 4:1（界面与结论里
+    # 都显式标注了"⚠ B′ 被截到 B，非 4:1"）。这种情况只能要求 MB′ > 0。
+    if _pg.res.window_clamped:
+        check(_db > 0, f"第 {_i + 1} 页 B′ 被截断时仍给出正尾段",
+              f"{_da:.4f}:{_db:.4f}")
+        continue
     check(_db > 0 and abs(_da / _db - 4.0) < 0.02,
           f"第 {_i + 1} 页标注区间 AM₁:M₁B′ = 4:1",
           f"{_da:.4f}:{_db:.4f} = {_da / _db:.3f}:1")

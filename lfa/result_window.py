@@ -51,6 +51,21 @@ DEFAULT_SMOOTH = 0.5
 SHOW_YELLOW_WARN = False
 
 
+def _peak_arg(res) -> tuple[float, float] | None:
+    """把分析出的峰转成 ``compute_thermal`` 的 ``peak=(t_peak, 温升)``。
+
+    **温度必须给温升幅度，不能给绝对温度**：``p.temp_c`` 是平滑曲线上的
+    绝对温度（约 26 °C），而 ``analyze_thermal`` 要的是减去基线后的抬升
+    （约 0.2 °C）。给绝对温度会让信噪比闸门算出 255 倍、把本该拒绝的
+    噪声直接放行（实测 result_20261201_230021 就这样从"红色拒绝"变成
+    "α=3.1 mm²/s"）。
+    """
+    if res is None or not res.ok or not res.peaks:
+        return None
+    p = res.peaks[0]
+    return float(p.t), float(p.temp_c) - float(res.baseline_c)
+
+
 @dataclass
 class PageView:
     """结果窗口的一页：一段数据 + 它的分析结果 + 热物性（可为 None）。
@@ -119,7 +134,7 @@ class ResultWindow(QMainWindow):
             self.pages = [PageView(
                 title="单脉冲",
                 t=win[0], temp=win[1], res=res,
-                thermal=self._compute_thermal(), pulse_index=1)]
+                thermal=self._compute_thermal(res), pulse_index=1)]
             return
 
         built = mp_mod.build(self.cfg, self.t_all, self.temp_all,
@@ -185,9 +200,15 @@ class ResultWindow(QMainWindow):
         if idx != getattr(self, "page_idx", 0):
             self._apply_page(idx)
 
-    def _compute_thermal(self) -> theory.ThermalResult:
-        """调用二维线源模型。任何异常都不许把窗口打死。"""
-        return ex.compute_thermal(self.cfg, self.t_all, self.temp_all)
+    def _compute_thermal(self, res: AnalysisResult | None = None
+                         ) -> theory.ThermalResult:
+        """调用二维线源模型。任何异常都不许把窗口打死。
+
+        传入 ``res`` 时用它识别出的峰作为峰时刻——这样左栏的 α 与图上标的
+        M 点是同一个峰。不传则模型自己定位（会与 M 差到秒量级）。
+        """
+        return ex.compute_thermal(self.cfg, self.t_all, self.temp_all,
+                                  _peak_arg(res))
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:

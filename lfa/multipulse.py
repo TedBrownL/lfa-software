@@ -180,7 +180,8 @@ def build(cfg: ExperimentConfig, t: np.ndarray, temp: np.ndarray,
             wait_s=(waits[i] if i < len(waits) else 0.0))
         seg.res = analyze_single(seg.t, seg.temp, single)
         if thermal_fn is not None:
-            seg.thermal = thermal_fn(single, seg.t, seg.temp)
+            seg.thermal = thermal_fn(single, seg.t, seg.temp,
+                                     _peak_arg(seg.res))
         out.pulses.append(seg)
 
     if not out.pulses:
@@ -191,6 +192,20 @@ def build(cfg: ExperimentConfig, t: np.ndarray, temp: np.ndarray,
     out.full = analyze_single(t, temp, cfg)
     out.avg = _average(out.pulses, single, thermal_fn)
     return out
+
+
+def _peak_arg(res) -> tuple[float, float] | None:
+    """把分析出的第一个峰转成 ``thermal_fn`` 的 ``peak`` 参数。
+
+    单脉冲段只有一个峰。传它进去，左栏的 α 就与界面上标的 M 用同一个峰
+    时刻——两者若各算各的，平台很平时能差到秒量级（实测最大 3.3 s）。
+    """
+    if res is None or not res.ok or not res.peaks:
+        return None
+    # 温度给**温升**（减基线），不是绝对温度：analyze_thermal 要的是抬升量，
+    # 混用会让信噪比闸门把绝对温度当峰高（26 °C 对 0.1 °C 噪声 = 255σ）。
+    p = res.peaks[0]
+    return float(p.t), float(p.temp_c) - float(res.baseline_c)
 
 
 def _average(pulses: list[PulseSegment], single: ExperimentConfig,
@@ -235,5 +250,5 @@ def _average(pulses: list[PulseSegment], single: ExperimentConfig,
     seg = PulseSegment(index=0, zero_s=0.0, t=grid, temp=avg_temp)
     seg.res = analyze_single(grid, avg_temp, single)
     if thermal_fn is not None:
-        seg.thermal = thermal_fn(single, grid, avg_temp)
+        seg.thermal = thermal_fn(single, grid, avg_temp, _peak_arg(seg.res))
     return seg

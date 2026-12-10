@@ -499,25 +499,52 @@ def _baseline(t: np.ndarray, y: np.ndarray) -> float:
     return float(np.median(y[: min(n, y.size)]))
 
 
-def locate_peak(t: np.ndarray, d: np.ndarray,
-                smooth_s: float = 0.08) -> tuple[float, float]:
-    """找峰的 (t_peak, 峰温升)。
+def locate_peak(t: np.ndarray, d: np.ndarray) -> tuple[float, float]:
+    """找峰的 ``(t_peak, 峰温升)``。``d`` 是**已减去冷态基线**的温升。
 
-    为什么不能直接 ``argmax``：二维线源的峰顶非常平（在峰附近温度对时间的
-    二阶导很小），0.05 °C 的量化噪声就能把 argmax 挪开好几秒。实测中
-    1.3 °C 的峰在峰顶 ±1 s 内的起伏只有几 mK，直接 argmax 会随机取到某个
-    噪声极大点上，导致 α 偏差 20% 以上。
+    判据与界面上标出的 M 点是同一个（:func:`lfa.experiment.peak_plateau_median`）：
+    在 1.0 级平滑的曲线上，取「峰值 − 2%×峰高」以上那段**平台**内时间的
+    中位数。两处用同一函数、同一平滑度，所以左栏的 α 与图上的 M 是同一个
+    峰时刻——不会出现"图上一个峰、算 α 用另一个点"。
 
-    做法：按 ``smooth_s`` 的**时间窗**做滑动平均（不是按点数！）再取极大，
-    然后用抛物线拟合峰顶邻域得到亚采样精度的峰时刻。峰温升取**平滑曲线**
-    在峰时刻处的值（与界面同一条线）。
+    为什么不能 ``argmax``：二维线源的峰顶非常平（峰附近温度对时间的二阶导
+    很小），0.1 °C 的量化噪声就能把 argmax 在平台里挪开。实测同一段真机
+    数据在平台内滑动取值点，峰时刻相差 ±0.6 s，而 α ∝ 1/t_peak 是线性依赖
+    的，等于 α 差 20% 以上。平台内取中位数把"取哪一点"的自由度消掉了：
+    平台里的点在噪声容差内同样高，中位数是不带偏向的代表值。
 
-    为什么窗要按时间算：早期写成 ``w = fs * smooth_s`` 点，在 6.4 kHz 的原始
-    数据上没问题，但曲线拟合前会把数据抽稀到 3000 点（约 33 Hz），此时
-    ``w ≈ 2.6`` 点，平滑等于没做，峰时刻偏到 9.97 s（真值 9.32 s）。
-    同一个函数必须对不同采样密度给出同一答案。
+    峰温升取**平滑曲线**在峰时刻处的值（与界面/导出图画出的线同一套规则）：
+    取原始单点会落在一个噪声尖上，取 ±1 s 内最大值又系统性偏高 47%
+    （→ k 偏低 32%），两者都不对。
+
+    **已知系统偏差（实测）**：平台普遍右偏——升温沿陡、衰减沿缓，所以平台
+    中点晚于真峰。在合成模型峰（无噪声，r=10 mm、t₀=0.1 s、α=4 mm²/s、峰在
+    6.30 s）上扫描阈值比例，峰时刻偏差与 α 偏差是：
+
+    ==========  =============  =============
+    阈值比例     峰时刻偏差      α 偏差
+    ==========  =============  =============
+    0.5%          +0.7%          −0.7%
+    1%            +1.4%          −1.4%
+    **2%（本处）**  **+2.7%**      **−2.7%**
+    3%            +4.1%          −4.0%
+    5%            +7.0%          −6.6%
+    ==========  =============  =============
+
+    所以 2% 这个选择换来的是 α 系统性偏低约 **2.7%**（峰越平、拖尾越重，
+    偏低越多）。这个偏差**不是噪声**，不会随多采数据消失，需要用校准系数
+    修正——与商业设备出厂标定的性质相同。选 2% 而不是 1%，是因为阈值越靠近
+    峰值，平台边界越受噪声支配（平台边界由"平滑后是否刚好高过阈值"决定，
+    噪声 0.005 °C 量级 vs 阈值间距 0.02 °C 量级）；2% 在"边界稳"与"偏差小"
+    之间取的折中。
+
+    **另一个已知局限**：峰顶始终没有回落的数据（记录在温度最高处结束）上，
+    "平台"其实是数据尾段，此时峰时刻没有物理意义——这类数据本身就不该
+    用来反解 α。
     """
-    from .experiment import boxcar
+    from .experiment import (PEAK_PLATEAU_LEVEL, boxcar, plateau_width_points,
+                             peak_plateau_median, smooth_level_to_width,
+                             smooth_series)
 
     d = np.asarray(d, dtype=np.float64)
     n = d.size
@@ -525,41 +552,17 @@ def locate_peak(t: np.ndarray, d: np.ndarray,
         i = int(np.argmax(d))
         return float(t[i]), float(d[i])
 
-    # 窗宽按时间折算成点数。调用方必须传足够密的数据：峰顶极平，
-    # 采样太稀时"峰"完全由噪声决定（实测抽稀到 33 Hz 时峰时刻偏到 9.97 s，
-    # 全分辨率是 9.32 s）。所以 :func:`fit_curve` 在抽稀之前先用原始数据定位。
+    # 先用轻平滑粗定峰位，再据此收缩窗宽——峰很窄时固定窗宽会把峰抹平
     fs = (n - 1) / max(float(t[-1] - t[0]), 1e-9)
-    w = max(3, int(round(fs * smooth_s)))
-    s = boxcar(d, min(w, max(3, n // 8)))
-    i = int(np.argmax(s))
-
-    # 峰顶抛物线拟合：取顶点两侧各 k 点，拟合 y = a τ² + b τ + c。
-    # k 按**点数**取（约 0.15 个平滑窗），再夹到数组的 1/10。
-    k = max(3, min(int(0.15 * w) + 3, n // 10))
-    lo, hi = max(0, i - k), min(n, i + k + 1)
-    if hi - lo >= 5:
-        xs = t[lo:hi] - t[i]
-        try:
-            c2, c1, _ = np.polyfit(xs, s[lo:hi], 2)
-            if c2 < 0:
-                dt = -c1 / (2.0 * c2)
-                if abs(dt) <= abs(xs[-1]):
-                    t_pk = float(t[i] + dt)
-                else:
-                    t_pk = float(t[i])
-            else:
-                t_pk = float(t[i])
-        except Exception:                                         # noqa: BLE001
-            t_pk = float(t[i])
-    else:
-        t_pk = float(t[i])
-
-    # 峰温升取**平滑曲线**在峰时刻处的值（与界面/导出图画出的线同一套规则）：
-    # 取原始单点会落在一个噪声尖上，取 ±1 s 内最大值又系统性偏高 47%
-    # （→ k 偏低 32%），两者都不对。平滑后峰顶的残余噪声只有 0.005 °C 量级。
-    # 用上面已经算好的 s（同一窗宽），避免再平滑一遍。
-    h = float(np.interp(t_pk, t, s))
-    return t_pk, h
+    rough = float(t[int(np.argmax(smooth_series(d, 0.2)))])
+    w = int(min(smooth_level_to_width(n, PEAK_PLATEAU_LEVEL),
+                plateau_width_points(n, fs, rough)))
+    t_pk, _, _, _ = peak_plateau_median(
+        t, d, base=0.0, level=PEAK_PLATEAU_LEVEL, width=w)
+    # 峰温升必须从**同一个窗宽**的曲线上读：用 1.0 级的全窗宽读，峰窄时
+    # 那个窗比峰还宽，读出来甚至会变成负值（实测峰在 0.11 s 时 −0.29 °C）。
+    s = boxcar(d, w)
+    return t_pk, float(np.interp(t_pk, t, s))
 
 
 def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
@@ -642,7 +645,8 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
                     t_rise: float = 0.0,
                     rtol_r: float = 0.05,
                     rtol_abs: float = 0.10,
-                    rtol_thick: float = 0.02) -> ThermalResult:
+                    rtol_thick: float = 0.02,
+                    peak: tuple[float, float] | None = None) -> ThermalResult:
     """由一次实验的 (t, T) 算出 α，再由 k = α·ρ·c_p 换算 k。
 
     参数
@@ -660,6 +664,12 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
     t_rise          挡片移开时的通光过渡时间 s（0 = 理想阶跃）。它会推后
                     峰时刻，因而让 α 略偏低；k 随之同比例偏低。
     rtol_*          相对误差估计，用于给出不确定度
+    peak            外部给定的峰 ``(t_peak, Δθ_peak)``。传入时直接用它，
+                    不再自己定位。这是为了**让左栏的 α 与图上标的 M 点用
+                    同一个峰时刻**：界面 M 点是用户在滑条当前平滑度下看到的
+                    那条曲线的平台中位，而本函数内部固定 1.0 级平滑。两条
+                    曲线在平台附近能差到秒量级（实测最大 3.3 s），若不统一，
+                    用户会看到"图上峰在 A、α 却按 B 算"。
 
     为什么 ρ、c_p 是必填而功率是选填
     --------------------------------
@@ -692,7 +702,10 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
 
     res.baseline_c = _baseline(t, y)
     d = y - res.baseline_c
-    res.t_peak_s, res.dtheta_peak = locate_peak(t, d)
+    if peak is not None and peak[0] > 0:
+        res.t_peak_s, res.dtheta_peak = float(peak[0]), float(peak[1])
+    else:
+        res.t_peak_s, res.dtheta_peak = locate_peak(t, d)
 
     if res.dtheta_peak <= 0 or res.t_peak_s <= t0:
         res.reason = (f"没有可用的温度峰（峰温升 {res.dtheta_peak:.3f} °C，"
@@ -712,11 +725,18 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
     # 单看幅度也不够——σ 大的设备上 0.15 °C 可能只有 1σ。
     sigma = _noise_sigma(d)
     res.noise_c = sigma
-    snr = res.dtheta_peak / sigma if sigma > 0 else float("inf")
+    # 信噪比闸门必须按**同一套平滑规则**下的峰高来判，不能用调用方传进来的
+    # 那个值：界面传的是当前滑条平滑度下的峰高（level 0.5），平滑越弱峰高
+    # 越贴噪声尖、偏高约 17%（实测 0.212 vs 0.181 °C）。1.7σ 与 2.0σ 恰好
+    # 落在这条闸门两侧，于是同一份噪声数据会因为"用户拖了下滑条"而从红色
+    # 拒绝变成给出 α——这是不可接受的。所以闸门一律用内部规则（1.0 级 +
+    # 窗宽上限）重新量一次峰高，与峰时刻是否外部给定无关。
+    snr_peak = res.dtheta_peak if peak is None else locate_peak(t, d)[1]
+    snr = snr_peak / sigma if sigma > 0 else float("inf")
     res.snr = snr
-    if res.dtheta_peak < MIN_PEAK_RISE_C:
+    if snr_peak < MIN_PEAK_RISE_C:
         res.reason = (
-            f"峰值温升只有 {res.dtheta_peak:.3f} °C，低于绝对下限 "
+            f"峰值温升只有 {snr_peak:.3f} °C，低于绝对下限 "
             f"{MIN_PEAK_RISE_C:g} °C（与 :data:`lfa.experiment.MIN_RISE_C` "
             f"同一依据：平稳段上的零假设散布最大 0.068 °C）。这样的峰与"
             f"噪声起伏无法区分，反解出的 α/k 没有意义。请检查激光是否真的"
@@ -724,7 +744,7 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
         return res
     if snr < MIN_PEAK_SNR:
         res.reason = (
-            f"峰值温升只有 {res.dtheta_peak:.3f} °C，是噪声 σ={sigma:.3f} °C 的 "
+            f"峰值温升只有 {snr_peak:.3f} °C，是噪声 σ={sigma:.3f} °C 的 "
             f"{snr:.1f} 倍（需要 > {MIN_PEAK_SNR:g} 倍）。这样的峰与噪声起伏"
             f"无法区分，反解出的 α/k 没有意义。请检查激光是否真的打到样品、"
             f"测温点是否对准、以及遮挡是否真的放开了光路。")

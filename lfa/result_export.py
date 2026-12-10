@@ -426,7 +426,14 @@ def export_result(zip_path: str, cfg: ExperimentConfig, res: AnalysisResult,
     folder = os.path.splitext(os.path.basename(zip_path))[0]
 
     if thermal is None:
-        thermal = ex.compute_thermal(cfg, t_all, temp_all)
+        # 传 res 的峰进去：导出的 PNG 与 json/md 里的 α 必须与图上标的 M
+        # 用同一个峰时刻，否则"图上峰在这里、α 按那里算"，读者无从核对。
+        peak = None
+        if res.ok and res.peaks:
+            # 温升 = 绝对温度 − 基线（峰温升，不是峰温度）
+            peak = (float(res.peaks[0].t),
+                    float(res.peaks[0].temp_c) - float(res.baseline_c))
+        thermal = ex.compute_thermal(cfg, t_all, temp_all, peak)
 
     # 只把展示窗口内的数据画进图里；CSV 保留 A→B 全段
     if res.window is not None:

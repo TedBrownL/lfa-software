@@ -121,9 +121,17 @@ check("analyze 成功", res.ok, res.reason or "ok")
 
 pk = res.peaks[0]
 s = ex.smooth_series(y, ex.PEAK_SMOOTH_LEVEL)
-i_apex = int(np.argmax(s))
-check("峰时刻与曲线顶点相差 < 100 ms", abs(pk.t - t[i_apex]) < 0.100,
-      f"{pk.t:.4f} vs 顶点 {t[i_apex]:.4f}（差 {(pk.t - t[i_apex]) * 1000:+.1f} ms）")
+# 判据已改（方法3）：峰时刻不再等于"当前平滑度曲线的 argmax"——平台很平时
+# argmax 只是平台里随机的一点，实测这条真机数据上它落在 0.690 s 的一个
+# 噪声小凸起上，而峰顶在 0.52 s 附近。现在要求：峰时刻落在**平台区间内**，
+# 且平台高度确实贴着曲线顶点（平台判对了地方）。
+check("峰时刻落在平台区间内",
+      pk.plateau[0] - 1e-9 <= pk.t <= pk.plateau[1] + 1e-9,
+      f"{pk.t:.4f} ∈ [{pk.plateau[0]:.4f}, {pk.plateau[1]:.4f}]")
+_s_peak = float(np.interp(pk.t, t, s))
+check("峰高与 level-0.5 曲线顶点相差 < 2%（平台判对了地方）",
+      abs(_s_peak - float(np.max(s))) / max(float(np.max(s)) - 25.0, 1e-9) < 0.02,
+      f"峰处 {_s_peak:.4f} vs 顶点 {float(np.max(s)):.4f}")
 line_val = float(np.interp(pk.t, t, s))
 check("峰高严格等于曲线在该处的值（标记落在线上）",
       abs(pk.temp_c - line_val) < 1e-9,
