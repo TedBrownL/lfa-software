@@ -552,6 +552,8 @@ class MainWindow(QMainWindow):
     # ---------------- 信号 ----------------
     def _connect(self) -> None:
         self.btn_rescan.clicked.connect(self._on_rescan)
+        self.cb_port.currentIndexChanged.connect(
+            lambda _i: self.refresh_device_settings(auto=True))
         self.btn_avg_apply.clicked.connect(self._apply_avg_value)
         self.btn_avg_lfa.clicked.connect(self._apply_lfa_setup)
         self.btn_adv.toggled.connect(self._on_adv_toggled)
@@ -625,10 +627,14 @@ class MainWindow(QMainWindow):
             return None
 
     def refresh_device_settings(self, auto: bool = False) -> None:
-        """读取并常显设备的信号处理设置。
+        """读取并常显设备的信号处理设置与连接状态。
 
         采集前会自动调用（见 :meth:`_start`），界面启动和换串口时也会调用，
         因此去掉了原来那个"点了看不出变化"的手动按钮。
+
+        "测温仪 → 状态"这一行也在这里更新：之前只有开始采集后的
+        `_on_opened` 会写它，设备插着、能读出设置，状态栏却一直显示
+        "未连接"，用户会误以为测温仪没连上。
         """
         if self.acq.is_running:
             return
@@ -637,13 +643,27 @@ class MainWindow(QMainWindow):
             self.lbl_sig.setText("⚠ 未连接设备")
             self.lbl_sig.setStyleSheet("color:#c0392b; font-weight:600;")
             self._signal_state = None
+            self.lbl_dev.setText("未连接")
+            self.lbl_dev.setStyleSheet("color:#c0392b; font-weight:600;")
             return
         try:
             self._signal_state = (dev.read_averaging_time_ms(),
                                   dev.read_smart_averaging(),
                                   dev.read_hold_mode())
+            try:
+                info = dev.identify()
+            except Exception:
+                info = None
         finally:
             dev.close()
+        if info is not None:
+            self.lbl_dev.setText(f"{info.port} @ {info.baudrate}\n"
+                                 f"SN {info.serial_number}  FW {info.firmware}")
+            self.lbl_dev.setStyleSheet("color:#1a7f37; font-weight:600;")
+            self.device_info = info
+        else:
+            self.lbl_dev.setText(f"{self.cb_port.currentData()} 已打开（设备信息读取失败）")
+            self.lbl_dev.setStyleSheet("color:#b8860b; font-weight:600;")
         self._render_signal_state()
 
     def _write_device_settings(self, avg_ms: int | None = None,
