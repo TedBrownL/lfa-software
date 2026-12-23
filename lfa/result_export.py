@@ -474,8 +474,8 @@ def export_multi(zip_path: str, cfg: ExperimentConfig, pulses: list,
         page2_pulse1.png      第 1 炮，单脉冲逻辑截取 + 标注 + 拟合
         page2_pulse1.csv      第 1 炮窗口内数据（时间以本炮零点为 0）
         page3_pulse2.png      …
-        pageN_average.png     平均单峰
-        pageN_average.csv     平均单峰数据（公共时间轴）
+        pageN_average.png     平均单峰（右端取各炮窗口右端最大值，再按自身峰重截 4:1）
+        pageN_average.csv     平均单峰数据（窗口内）
         config.json           实验配置 + 各页分析摘要 + 多脉冲时序
         实验结论.md           全窗口概览 / 各单脉冲 / 平均，分节
     """
@@ -706,6 +706,10 @@ def _conclusion_multi(cfg: ExperimentConfig, full, pulses: list, avg,
                 f"{n} 炮按**各自零点**对齐后逐点平均。按零点对齐而不是按峰"
                 f"对齐：峰时刻本身就是要测的量，把峰平移到一起会人为抹掉"
                 f"峰时刻的散布，反解出的 α 也就不再有物理含义。",
+                "",
+                "平均曲线的右端取各炮 4:1 窗口右端的最大值，逐点平均时按每条"
+                "曲线自己的窗口计入（分母随有效炮数变化）；平均曲线形成后重新"
+                "定位峰值，再按 4:1 截取展示窗口。",
                 ""]
         out += _single_summary(avg.res, avg.thermal, usym)
         out += [""]

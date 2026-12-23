@@ -212,8 +212,20 @@ def _average(pulses: list[PulseSegment], single: ExperimentConfig,
              thermal_fn=None) -> PulseSegment | None:
     """按各自零点对齐后逐点平均，得到「平均单峰」。
 
-    平均区间取各单脉冲**分析窗口**的交集：交集之外并非所有曲线都有数据，
-    硬凑会把某一条的尾巴当成平均值的一部分。交集为空时退回最短的那条。
+    各炮的单脉冲窗口左端都是零点前基线（共同起点），右端是 4:1 窗口的
+    B′ = M·(1+1/4)，随该炮峰时刻 M 的散布而不同。平均曲线的右端取各窗口
+    右端的**最大值**，而不是交集：
+
+    * 取交集时右端是 min(B′)，由峰时刻最早的那一炮决定。炮数越多，某一炮
+      的峰越可能偏早，min(B′) 越容易落到平均峰之前，平均曲线就只剩温升段。
+      100 炮真机数据实测 min(B′)=0.684 s，而平均峰约 0.86 s，交集截断后
+      平均峰被定位在 0.677 s，4:1 窗口随后被钳到 B，是假峰。
+    * 取最大值后，平均曲线覆盖完整时间范围；再对平均曲线重新做单脉冲
+      的峰值定位与 4:1 截取，平均页的展示窗口由平均曲线自己的峰决定。
+
+    逐点平均时按每条曲线自己的窗口 [wlo, whi] 计入：在 [起点, min(终点)]
+    内所有炮都参与（分母 = 炮数），往右越过某个终点后该炮不再计入，分母
+    相应减小；不会把某条曲线窗口之外的原始片段尾巴算进去。
     """
     usable = [p for p in pulses if p.t.size > 10]
     if len(usable) < 2:
@@ -225,27 +237,41 @@ def _average(pulses: list[PulseSegment], single: ExperimentConfig,
             wins.append((float(p.res.window[0]), float(p.res.window[1])))
         else:
             wins.append((float(p.t[0]), float(p.t[-1])))
-    lo = max(w[0] for w in wins)
-    hi = min(w[1] for w in wins)
-    if hi - lo < 1e-3:
-        k = int(np.argmin([w[1] - w[0] for w in wins]))
-        lo, hi = wins[k]
-        usable = [usable[k]]
-        if len(usable) < 2:
-            return None
 
-    # 公共时间轴：取各段点距的中位数，点数取最短那条的长度，避免插值后
-    # 凭空造出比原始数据更密的点（那只是把噪声抹匀，不增加信息）。
+    # 左端取各窗口左端的最大值：那里每一条曲线都有数据，公共的零点前基线
+    # 不会被某条缺数据的曲线拉偏。右端取各窗口右端的最大值，见文档字符串。
+    lo = max(w[0] for w in wins)
+    hi = max(w[1] for w in wins)
+    if hi - lo < 1e-3:
+        return None
+
+    # 公共时间轴：取各段点距的中位数，点数按总跨度换算，不按最短那段截短
+    # （右端取最大值后跨度可比最短段更长，截短会降低采样密度）。
     dts = [float(np.median(np.diff(p.t))) for p in usable if p.t.size > 2]
     dt = float(np.median(dts)) if dts else 1e-3
-    n_pts = max(8, min(int((hi - lo) / dt) + 1,
-                       min(p.t.size for p in usable)))
+    n_pts = max(8, int(round((hi - lo) / dt)) + 1)
     grid = np.linspace(lo, hi, n_pts)
 
     acc = np.zeros_like(grid)
-    for p in usable:
-        acc += np.interp(grid, p.t, p.temp)
-    avg_temp = acc / len(usable)
+    count = np.zeros_like(grid)
+    for p, (wlo, whi) in zip(usable, wins):
+        m = (grid >= wlo) & (grid <= whi)
+        if not m.any():
+            continue
+        acc[m] += np.interp(grid[m], p.t, p.temp)
+        count[m] += 1.0
+    if not np.all(count > 0):
+        # 窗口连续且都含 lo，正常不会出现无覆盖的点；出现时按未覆盖区间截掉，
+        # 避免把除零产生的 inf 交给分析。
+        ok = count > 0
+        if not ok.any():
+            return None
+        first = int(np.argmax(ok))
+        last = ok.size - 1 - int(np.argmax(ok[::-1]))
+        grid, acc, count = grid[first:last + 1], acc[first:last + 1], count[first:last + 1]
+        if not np.all(count > 0):
+            return None
+    avg_temp = acc / count
 
     seg = PulseSegment(index=0, zero_s=0.0, t=grid, temp=avg_temp)
     seg.res = analyze_single(grid, avg_temp, single)

@@ -353,6 +353,82 @@ w13b.close()
 app.processEvents()
 os.remove(out13)
 
+
+print()
+print("=" * 72)
+print("[7] 大炮数：平均曲线右端取 max(B′)，重定位峰后按 4:1 截取，不再被过早截断")
+print("=" * 72)
+# 100 炮真机数据：峰时刻 0.547~1.154 s，min(B′)=0.684 s 落在平均峰（~0.86 s）
+# 之前。旧实现取交集 → 平均曲线只到 0.684 s，平均峰被定位在 0.677 s 并被钳位。
+# 这里用 40 炮、峰时刻散布 0.56~1.14 s 的合成数据复现该格局。
+_alphas = np.linspace(160e-6, 60e-6, 40)
+_ps = []
+_rng = np.random.default_rng(11)
+for _a in _alphas:
+    _tt = np.arange(-0.4, 2.5, 1.0 / 500.0)
+    _aa = R * R / (4.0 * _a)
+    _tp = th.peak_time(R, _a, T0)
+    _g = th.peak_gain(_aa, _tp, T0)
+    _amp = 1.0 / _g if _g > 0 else 1.0
+    _yy = np.full_like(_tt, 19.0)
+    _m = _tt > 0
+    _yy[_m] = 19.0 + th.theta(_tt[_m], _aa, T0, _amp)
+    _yy += _rng.normal(0.0, 0.015, _yy.size)
+    _cfg1 = ExperimentConfig(pulse_count=1, pulse_width_s=T0,
+                             radius_mm=R * 1000, thickness_mm=0.5,
+                             density=RHO, specific_heat=CP)
+    _res = ex.analyze(_tt, _yy, _cfg1)
+    check(_res.ok, "合成炮分析成功", f"{_res.reason}")
+    _ps.append(mp.PulseSegment(index=len(_ps) + 1, zero_s=0.0,
+                               t=_tt, temp=_yy, res=_res))
+_pk = np.array([q.res.peaks[0].t for q in _ps])
+_bp = np.array([q.res.window[1] for q in _ps])
+check(_bp.min() < float(np.median(_pk)),
+      "前提成立：min(B′) 落在中位峰之前（旧实现必截断）",
+      f"min B′={_bp.min():.3f}, 中位峰={np.median(_pk):.3f}")
+_avg7 = mp._average(_ps, ExperimentConfig(pulse_count=1, pulse_width_s=T0,
+                                           radius_mm=R * 1000,
+                                           thickness_mm=0.5,
+                                           density=RHO, specific_heat=CP))
+check(_avg7 is not None and _avg7.res.ok, "平均曲线可分析")
+if _avg7 is not None and _avg7.res.ok:
+    check(abs(float(_avg7.t[-1]) - float(_bp.max())) < 0.01,
+          "平均曲线右端 = max(B′)", f"{_avg7.t[-1]:.3f} vs {_bp.max():.3f}")
+    _ap = _avg7.res.peaks[0].t
+    check(_ap > float(_bp.min()), "平均峰落在 min(B′) 之后",
+          f"{_ap:.3f} > {_bp.min():.3f}")
+    check(not _avg7.res.window_clamped, "平均页窗口未被钳位",
+          f"clamped={_avg7.res.window_clamped}")
+    _iv = _avg7.res.intervals
+    check(len(_iv) == 2 and abs(_iv[0].duration / _iv[1].duration - 4.0) < 0.05,
+          "平均页标注区间 AM₁:M₁B′ = 4:1",
+          f"{_iv[0].duration:.3f}:{_iv[1].duration:.3f}")
+    _wl, _wh = _avg7.res.window
+    check(_wh > _ap and _wh <= float(_avg7.t[-1]) + 1e-6,
+          "平均页展示窗口覆盖峰并落在平均数据范围内",
+          f"window=[{_wl:.3f},{_wh:.3f}], peak={_ap:.3f}")
+
+# 分母随有效炮数变化：两炮窗口右端不同，越过后只由覆盖到的炮参与平均。
+_tw = np.arange(-0.2, 1.0, 0.001)
+_r1 = ex.AnalysisResult(ok=True, t_b=1.0, window=(-0.2, 0.5))
+_r2 = ex.AnalysisResult(ok=True, t_b=1.0, window=(-0.2, 1.0))
+_q1 = mp.PulseSegment(index=1, t=_tw, temp=np.full_like(_tw, 1.0), res=_r1)
+_q2 = mp.PulseSegment(index=2, t=_tw, temp=np.full_like(_tw, 3.0), res=_r2)
+_a2 = mp._average([_q1, _q2], ExperimentConfig(pulse_count=1,
+                                               pulse_width_s=T0,
+                                               radius_mm=R * 1000,
+                                               density=RHO, specific_heat=CP))
+check(_a2 is not None, "两炮平均有输出")
+if _a2 is not None:
+    _left = float(np.interp(0.4, _a2.t, _a2.temp))
+    _right = float(np.interp(0.8, _a2.t, _a2.temp))
+    check(abs(_left - 2.0) < 1e-6, "公共段内分母为 2（两炮都在）",
+          f"{_left:.4f}")
+    check(abs(_right - 3.0) < 1e-6, "越过短窗口后分母为 1（仅覆盖到的炮）",
+          f"{_right:.4f}")
+    check(abs(float(_a2.t[-1]) - 1.0) < 1e-6, "右端取较长窗口的终点",
+          f"{_a2.t[-1]:.4f}")
+
 print()
 if _fail:
     print(f"失败 {len(_fail)} 项：" + "、".join(_fail))

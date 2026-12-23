@@ -234,7 +234,8 @@ class ResultWindow(QMainWindow):
                 "多脉冲 = 重复单脉冲。\n"
                 "全窗口：整段曲线（含回温等待），只展示不计算 α/k；\n"
                 "脉冲 n：第 n 炮按单脉冲逻辑截取并计算；\n"
-                "平均单峰：各炮按零点对齐后逐点平均。")
+                "平均单峰：各炮按零点对齐后逐点平均，窗口取各炮右端最大值，"
+                "再按平均曲线自身的峰截取。")
             f_page.addRow(self.cb_page)
             pl.addWidget(gb_page)
             self.cb_page.currentIndexChanged.connect(self._on_page_changed)
