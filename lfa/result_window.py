@@ -83,6 +83,10 @@ class PageView:
     full_view: bool = False
     #: 平均页
     is_avg: bool = False
+    #: 叠加页：主曲线为平均单峰（res/thermal 同平均页），另外叠加全部单脉冲
+    is_overlay: bool = False
+    #: 叠加页上的全部单脉冲（[(t, temp), ...]，已按各自零点对齐、截到公共展示窗口）
+    overlay: list = None
     #: 该页对应的脉冲序号（1 起）；全窗口与平均页为 0
     pulse_index: int = 0
 
@@ -166,6 +170,20 @@ class ResultWindow(QMainWindow):
                 title=f"平均单峰（{built.n} 次）",
                 t=at, temp=atemp, res=built.avg.res,
                 thermal=built.avg.thermal, is_avg=True))
+            # 叠加页：平均单峰为不透明主曲线，各单脉冲以低透明度叠画在后层。
+            # 单脉冲按各自零点对齐后，只取与平均页展示窗口重叠的部分。
+            over = []
+            lo, hi = (float(at[0]), float(at[-1])) if at.size else (0.0, 0.0)
+            for p in built.pulses:
+                pt, ptemp = p.t, p.temp
+                m = (pt >= lo) & (pt <= hi)
+                if int(m.sum()) > 1:
+                    over.append((pt[m], ptemp[m]))
+            pages.append(PageView(
+                title=f"叠加（{built.n} 次）",
+                t=at, temp=atemp, res=built.avg.res,
+                thermal=built.avg.thermal, is_avg=True, is_overlay=True,
+                overlay=over))
         self.pages = pages
 
     def _window_of(self, res: AnalysisResult):
@@ -235,7 +253,8 @@ class ResultWindow(QMainWindow):
                 "全窗口：整段曲线（含回温等待），只展示不计算 α/k；\n"
                 "脉冲 n：第 n 炮按单脉冲逻辑截取并计算；\n"
                 "平均单峰：各炮按零点对齐后逐点平均，窗口取各炮右端最大值，"
-                "再按平均曲线自身的峰截取。")
+                "再按平均曲线自身的峰截取；\n"
+                "叠加：平均单峰为不透明主曲线，全部单脉冲以低透明度叠在底层。")
             f_page.addRow(self.cb_page)
             pl.addWidget(gb_page)
             self.cb_page.currentIndexChanged.connect(self._on_page_changed)
@@ -315,6 +334,8 @@ class ResultWindow(QMainWindow):
         self.plot.setLabel("bottom", "时间 / s（0 = 激光脉冲）")
         self.plot.getPlotItem().setDownsampling(auto=False)
         self._curve = self.plot.plot(pen=pg.mkPen("#c0392b", width=1.4))
+        # 叠加页的底层单脉冲曲线（低透明度）：放在主曲线之下，不遮挡平均线。
+        self._overlay_curves: list = []
         # 模型预测曲线：叠加在同一张图上，形状对不上时一眼就能看出来。
         self._fit_curve = self.plot.plot(
             pen=pg.mkPen("#1f6feb", width=1.2, style=Qt.PenStyle.DashLine))
@@ -465,6 +486,7 @@ class ResultWindow(QMainWindow):
         width = max(int(self.plot.getViewBox().width()), 300)
         xs, ys = envelope(self.t, y_disp, width * 2)
         self._curve.setData(xs, ys, connect="finite")
+        self._update_overlay_curves(level, width)
 
         self._update_fit_curve()
         self._draw_annotations()
@@ -472,6 +494,36 @@ class ResultWindow(QMainWindow):
         # 视窗定了以后，峰点文字的**屏幕位置**才确定，分层避让才有意义。
         # 放在 _apply_full_view 之前排的话，量到的是上一版视野的坐标。
         self._layout_peak_labels()
+
+    def _update_overlay_curves(self, level: float, width: int) -> None:
+        """叠加页：把各单脉冲以低透明度画在平均曲线下方。
+
+        单脉冲只用屏幕宽度 1/3 的包络抽稀（每条最多约 500 点），
+        透明度也要低：既看得见各炮的散布，又不干扰平均曲线的可见性。
+        非叠加页/单脉冲页清空，不留下上一页的曲线。
+        """
+        page = self.pages[self.page_idx] if self.pages else None
+        want = page is not None and getattr(page, "is_overlay", False)
+        if not want:
+            for c in self._overlay_curves:
+                self.plot.removeItem(c)
+            self._overlay_curves = []
+            return
+        data = getattr(page, "overlay", None) or []
+        # 复用已有条目，避免每次重绘都新建/删除 100 条曲线
+        while len(self._overlay_curves) < len(data):
+            c = self.plot.plot(pen=pg.mkPen("#7a7a7a", width=0.8))
+            c.setZValue(-1)
+            self._overlay_curves.append(c)
+        while len(self._overlay_curves) > len(data):
+            c = self._overlay_curves.pop()
+            self.plot.removeItem(c)
+        n_pts = max(120, width // 2)
+        for c, (ot, oy) in zip(self._overlay_curves, data):
+            sy = c_to_unit(ex.smooth_series(oy, level), self.unit)
+            ox, oyy = envelope(np.asarray(ot, dtype=float), sy, n_pts)
+            c.setData(ox, oyy, connect="finite")
+            c.setPen(pg.mkPen(122, 122, 122, 70, width=0.8))
 
     def _on_fit_toggled(self) -> None:
         """勾选框切换：拟合线变了，拟合峰标记必须跟着出现/消失。
@@ -526,6 +578,13 @@ class ResultWindow(QMainWindow):
         if ys is None or not len(ys):
             return
         lo, hi = float(np.min(ys)), float(np.max(ys))
+        # 叠加页的底层单脉冲曲线也要框进纵轴：否则个别偏高的单脉冲曲线
+        # 被裁到画面外，看不出它们与平均曲线的偏离。
+        for c in self._overlay_curves:
+            cy = c.yData
+            if cy is not None and len(cy):
+                lo = min(lo, float(np.min(cy)))
+                hi = max(hi, float(np.max(cy)))
         # 拟合峰标记画在拟合虚线上，可能高于实测曲线，必须一起框进纵轴，
         # 否则标记被裁到画面外，看起来像"没画"。
         fpeak = self._fit_peak_x()

@@ -154,10 +154,17 @@ app = QApplication.instance() or QApplication(sys.argv)
 w = ResultWindow(t, y, cfg, mr.full, unit="C")
 w.show()
 app.processEvents()
-check(len(w.pages) == 4, "2 炮 → 4 页（全窗口 + 2 炮 + 平均）",
+check(len(w.pages) == 5,
+      "2 炮 → 5 页（全窗口 + 2 炮 + 平均 + 叠加）",
       f"{len(w.pages)}")
 check(w.pages[0].thermal is None, "第 1 页（全窗口）不计算 α/k")
 check(all(p.thermal is not None for p in w.pages[1:]), "后续页都有 α/k")
+check(w.pages[-1].is_overlay and w.pages[-2].is_avg,
+      "最后一页是叠加页，倒数第二页是平均单峰",
+      f"{w.pages[-1].title} / {w.pages[-2].title}")
+check(len(getattr(w.pages[-1], "overlay", []) or []) == 2,
+      "叠加页含 2 条单脉冲曲线",
+      f"{len(getattr(w.pages[-1], 'overlay', []) or [])}")
 check("不计算 α/k" in w.lbl_thermal.text(), "全窗口页左栏写明了原因",
       w.lbl_thermal.text()[:40].replace("\n", " "))
 
@@ -226,6 +233,7 @@ for want in ("page1_full.png", "page1_full.csv",
              "page2_pulse1.png", "page2_pulse1.csv",
              "page3_pulse2.png", "page3_pulse2.csv",
              "page4_average.png", "page4_average.csv",
+             "page5_overlay.png", "page5_overlay.csv",
              "config.json", "实验结论.md"):
     check(want in names, f"包含 {want}")
 
@@ -281,9 +289,10 @@ check(mr13.full.ok and len(mr13.full.intervals) == 14,
 w13 = ResultWindow(t13, y13, cfg13, mr13.full, unit="C")
 w13.show()
 app.processEvents()
-check(len(w13.pages) == 15, "13 炮 → 15 页（全窗口 + 13 炮 + 平均）",
+check(len(w13.pages) == 16,
+      "13 炮 → 16 页（全窗口 + 13 炮 + 平均 + 叠加）",
       f"{len(w13.pages)}")
-check(w13.cb_page.count() == 15, "下拉框 15 条")
+check(w13.cb_page.count() == 16, "下拉框 16 条")
 w13.close()
 app.processEvents()
 
@@ -314,9 +323,10 @@ with zipfile.ZipFile(out13) as z:
     png13 = [n for n in n13 if n.endswith(".png")]
     cfgj13 = json.loads(next(z.read(n) for n in z.namelist()
                              if n.endswith("config.json")))
-check(len(png13) == 15, "13 炮导出 15 张 png", f"{len(png13)}")
-check("page15_average.png" in n13, "最后一页是 page15_average.png")
-check("page14_pulse13.png" in n13, "倒数第二页是 page14_pulse13.png")
+check(len(png13) == 16, "13 炮导出 16 张 png", f"{len(png13)}")
+check("page15_average.png" in n13, "平均页是 page15_average.png")
+check("page14_pulse13.png" in n13, "脉冲 13 页是 page14_pulse13.png")
+check("page16_overlay.png" in n13, "最后一页是叠加页 page16_overlay.png")
 check(len(cfgj13["pages"]["pulses"]) == 13, "config 里 13 炮的记录",
       f"{len(cfgj13['pages']['pulses'])}")
 check(len(cfgj13["pages"]["full"]["analysis"]["intervals"]) == 14,

@@ -15,6 +15,7 @@
     ├─ page2_pulse1.png/.csv    第 1 炮，单脉冲逻辑
     ├─ page3_pulse2.png/.csv    第 2 炮 …
     ├─ pageN_average.png/.csv   平均单峰
+    ├─ pageN+1_overlay.png/.csv 叠加页（平均单峰 + 低透明度单脉冲）
     ├─ config.json              配置 + 多脉冲时序 + 各页分析摘要
     └─ 实验结论.md              概览 / 各炮 / 平均，分节
 
@@ -132,7 +133,8 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
                 unit: str, smooth_level: float,
                 cfg: ExperimentConfig | None = None,
                 width: int = 2400, height: int = 1350,
-                thermal=None) -> bytes:
+                thermal=None, overlay=None,
+                main_label: str = "温升曲线") -> bytes:
     """用 matplotlib 离屏渲染标注后的曲线（高清、可直接放进论文）。
 
     为什么不再用 pyqtgraph 的 ImageExporter：它按场景尺寸出图，实测请求
@@ -142,6 +144,9 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
 
     图上包含：图标题（正上方）、坐标轴标题与单位、图例、峰点标注、
     区间横线（与界面同一套 :func:`lfa.experiment.band_layout`）。
+
+    ``overlay`` 非 None 时（多脉冲叠加页）把各单脉冲以低透明度画在底层，
+    主曲线（平均单峰）照常不透明；``main_label`` 用来改图例里主曲线的名字。
     """
     import io as _io
 
@@ -169,8 +174,29 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     fig.subplots_adjust(left=0.075, right=0.975, top=0.885, bottom=0.175)
     ax = fig.add_subplot(111)
 
+    # 叠加页：各单脉冲以低透明度画在底层（先画，后画的是主曲线）。
+    # 透明度取 0.18、线宽 0.9：既看得见各炮散布，又不干扰主曲线。
+    ov_lo = ov_hi = None
+    if overlay:
+        for k, (ot, oy) in enumerate(overlay):
+            oy_disp = ex.smooth_series(oy, smooth_level)
+            if unit == "K":
+                oy_disp = oy_disp + KELVIN_OFFSET
+            ox, oyy = envelope(np.asarray(ot, dtype=float), oy_disp,
+                               max(120, width // 2))
+            if ox.size < 2:
+                continue
+            ax.plot(ox, oyy, color="#7a7a7a", alpha=0.18, linewidth=0.9,
+                    zorder=1, label="各单脉冲" if k == 0 else None)
+            if ov_lo is None:
+                ov_lo, ov_hi = float(np.min(oyy)), float(np.max(oyy))
+            else:
+                ov_lo = min(ov_lo, float(np.min(oyy)))
+                ov_hi = max(ov_hi, float(np.max(oyy)))
+
     xs, ys = envelope(t, y_disp, width * 2)
-    ax.plot(xs, ys, color="#c0392b", linewidth=1.6, label="温升曲线")
+    ax.plot(xs, ys, color="#c0392b", linewidth=1.6, label=main_label,
+            zorder=3)
 
     # 模型预测曲线（虚线）：形状对不上时，这张图自己就把问题说清楚了。
     # 保留 tt_fit/yy_fit 给下面的"拟合峰"标记用：那个标记必须落在**这条虚线**
@@ -194,6 +220,9 @@ def _render_png(t: np.ndarray, temp_c: np.ndarray, res: AnalysisResult,
     n_rows = len(res.intervals) if (res.ok and res.intervals) else 0
 
     lo, hi = float(np.min(ys)), float(np.max(ys))
+    if ov_lo is not None and ov_hi is not None:
+        lo = min(lo, ov_lo)
+        hi = max(hi, ov_hi)
     # 模型曲线也框进纵轴——但必须用它**实际画出来的**范围，不能拿 amp 当高度。
     # amp 是温升幅度（Δθ = amp·shape，峰值约 amp/3~1，视 A 而定），
     # 不是绝对温度。早期把 amp+baseline 当 hi，实测把纵轴从 1.9 °C 撑到
@@ -476,6 +505,8 @@ def export_multi(zip_path: str, cfg: ExperimentConfig, pulses: list,
         page3_pulse2.png      …
         pageN_average.png     平均单峰（右端取各炮窗口右端最大值，再按自身峰重截 4:1）
         pageN_average.csv     平均单峰数据（窗口内）
+        pageN+1_overlay.png   叠加页：平均单峰（不透明）+ 全部单脉冲（低透明度）
+        pageN+1_overlay.csv   与平均单峰相同的窗口内数据（叠加页的横轴数据）
         config.json           实验配置 + 各页分析摘要 + 多脉冲时序
         实验结论.md           全窗口概览 / 各单脉冲 / 平均，分节
     """
@@ -520,7 +551,7 @@ def export_multi(zip_path: str, cfg: ExperimentConfig, pulses: list,
             pt, ptemp, cfg,
             f"脉冲 {i}，窗口内数据（时间以本炮零点为 0）")))
 
-    # ---- 最后一页：平均单峰 ----
+    # ---- 倒数第二页：平均单峰 ----
     n_pages = 2 + len(pulses)
     if avg is not None:
         at, atemp = ex.clip_window(avg.t, avg.temp, avg.res)
@@ -529,6 +560,27 @@ def export_multi(zip_path: str, cfg: ExperimentConfig, pulses: list,
         entries.append((f"page{n_pages}_average.csv", _csv_bytes_multi(
             at, atemp, cfg,
             f"平均单峰：{len(pulses)} 炮按各自零点对齐后逐点平均")))
+
+    # ---- 最后一页：叠加（平均单峰 + 全部单脉冲，低透明度） ----
+    if avg is not None:
+        n_ov = n_pages + 1
+        lo_o, hi_o = float(at[0]), float(at[-1]) if at.size else 0.0
+        over = []
+        for p in pulses:
+            m = (p.t >= lo_o) & (p.t <= hi_o)
+            if int(m.sum()) > 1:
+                over.append((p.t[m], p.temp[m]))
+        cfg_ov = cfg
+        from dataclasses import replace as _replace_ov
+        cfg_ov = _replace_ov(
+            cfg, material=(cfg.material or "") + "（叠加）")
+        png_ov = _render_png(at, atemp, avg.res, unit, smooth_level, cfg_ov,
+                             thermal=avg.thermal, overlay=over,
+                             main_label="平均单峰")
+        entries.append((f"page{n_ov}_overlay.png", png_ov))
+        entries.append((f"page{n_ov}_overlay.csv", _csv_bytes_multi(
+            at, atemp, cfg,
+            f"叠加：平均单峰 + {len(pulses)} 条单脉冲（低透明度叠画）")))
 
     json_text = _config_to_json_multi(cfg, full, pulses, avg, unit, baseline_c)
     md_text = _conclusion_multi(cfg, full, pulses, avg, unit, baseline_c)
