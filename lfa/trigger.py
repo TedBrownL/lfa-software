@@ -45,6 +45,11 @@ BOARD_WRAP_US = 1 << 32          # UNO micros() 是 uint32，约 71 分钟回绕
 DEFAULT_BAUD = 115200
 #: 固件默认的脉宽上限（ms），连上后会从 ID 回复里读到真实值
 DEFAULT_MAX_ON_MS = 3000
+#: 加热片心跳间隔（s）。固件默认 5 s 收不到 HEAT 就自动关断，
+#: 这里留足余量；开火期间命令串行化会短暂占住串口，但单脉冲只有百毫秒量级。
+HEAT_HEARTBEAT_S = 1.0
+#: 固件默认的加热心跳超时（ms），连上后从 ID 回复里读到真实值
+DEFAULT_HEAT_TIMEOUT_MS = 5000
 
 
 class TriggerError(RuntimeError):
@@ -97,6 +102,21 @@ class SolenoidLink:
         self._ser = None
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
+        # 串口命令的事务锁：开火（写命令→等 ACK→等 DONE）与加热心跳
+        # 共用一条串口，必须整段串行化，否则一方的 _wait_for 会吞掉
+        # 另一方的回包（ACK/DONE 被当成"不相干的行"丢掉）。
+        self._io_lock = threading.RLock()
+
+        # ---- 加热片（同一块 UNO 的 D9 PWM）----
+        self.heat_timeout_ms = DEFAULT_HEAT_TIMEOUT_MS
+        self.heat_error = ""
+        self._heat_pct = 0            # 目标占空比（用户设定）
+        self._heat_applied = 0        # 固件已确认的占空比
+        self._heat_dirty = False      # 有未经固件确认的变更
+        self._heat_last_sent = 0.0
+        self._heat_wake = threading.Event()
+        self._heat_stop = threading.Event()
+        self._heat_thread: threading.Thread | None = None
 
         # 板载 micros() 回绕处理：记一对 (原始读数, 展开后的绝对 µs)
         self._ref_raw: int | None = None
@@ -146,6 +166,10 @@ class SolenoidLink:
             "busy": self.busy,
             "busy_kind": self._busy_kind,
             "result_seq": self.result_seq,
+            "heat_pct": self._heat_pct,
+            "heat_applied": self._heat_applied,
+            "heat_error": self.heat_error,
+            "heat_timeout_ms": self.heat_timeout_ms,
         }
 
     # ------------------------------------------------------------------
@@ -224,6 +248,7 @@ class SolenoidLink:
             self.firmware = fw
             self.state = "ready"
             self.message = f"已连接 {port}（固件 v{fw}，RTT {self.rtt_ms:.1f} ms）"
+        self._start_heat_loop()
 
     def _handshake(self) -> str:
         """确认对面是电磁铁固件，并读回脉宽上限。"""
@@ -238,6 +263,8 @@ class SolenoidLink:
             raise TriggerError(f"{self.port} 是电磁铁固件但没有 ID 回复，"
                                "可能是旧版本固件，请重新烧写。")
         self.max_ms = r.get_int("max_ms", DEFAULT_MAX_ON_MS)
+        self.heat_timeout_ms = r.get_int("heat_timeout_ms",
+                                         DEFAULT_HEAT_TIMEOUT_MS)
         raw = r.raw
         i = raw.find("v")
         j = i + 1
@@ -276,6 +303,14 @@ class SolenoidLink:
 
     def close(self) -> None:
         ser = self._ser
+        self._heat_stop.set()
+        self._heat_wake.set()
+        self._heat_dirty = False
+        self._heat_pct = 0
+        self._heat_applied = 0
+        th = self._heat_thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=2.0)
         with self._lock:
             self._ser = None
             self.state = "disconnected"
@@ -343,6 +378,13 @@ class SolenoidLink:
 
     def _do_fire(self, on_ms: int, n_pulses: int, off_ms: int,
                  token: int = 0) -> None:
+        # 整个"写命令 → 等 ACK → 等 DONE"是一个事务，期间不允许加热心跳
+        # 插进来抢回包。
+        with self._io_lock:
+            self._do_fire_locked(on_ms, n_pulses, off_ms, token)
+
+    def _do_fire_locked(self, on_ms: int, n_pulses: int, off_ms: int,
+                        token: int = 0) -> None:
         if on_ms < 1:
             on_ms = 1
         if on_ms > self.max_ms:
@@ -396,6 +438,10 @@ class SolenoidLink:
                 done += 1
                 if n_pulses > 1 and done >= n_pulses:
                     done_ok = True
+                if n_pulses == 1 and done >= 1:
+                    # 单脉冲收齐即可结束，原来要空等到 deadline（约 2.7 s），
+                    # 既拖慢界面也会挡住加热心跳
+                    break
             elif r.kind == "DONE" and r.raw.endswith("DONE TRAIN"):
                 # "DONE TRAIN" 没有 key=value 字段，只能按整行判断
                 done_ok = True
@@ -423,6 +469,87 @@ class SolenoidLink:
             res.reason = ("脉冲已发出，但没有收到完整的结束回报："
                           f"{done}/{n_pulses}（{detail or '超时'}）")
         self._finish_fire(res, token)
+
+    # ------------------------------------------------------------------
+    # 加热片（D9 PWM，与电磁铁共用这块 UNO）
+    # ------------------------------------------------------------------
+    @property
+    def heat_pct(self) -> int:
+        return self._heat_pct
+
+    def _start_heat_loop(self) -> None:
+        if self._heat_thread is not None and self._heat_thread.is_alive():
+            return
+        self._heat_stop.clear()
+        self._heat_thread = threading.Thread(
+            target=self._heat_loop, daemon=True, name="lfa-heat")
+        self._heat_thread.start()
+
+    def set_heat_async(self, pct: int) -> bool:
+        """设置加热片占空比 0..100（异步，由后台心跳线程下发并周期刷新）。"""
+        pct = int(pct)
+        if pct < 0 or pct > 100:
+            raise ValueError("加热百分比必须在 0..100")
+        with self._lock:
+            if self.state != "ready" or self._ser is None:
+                return False
+            self._heat_pct = pct
+            self._heat_dirty = True
+            self.heat_error = ""
+        self._heat_wake.set()
+        return True
+
+    def heat_off_async(self) -> bool:
+        """立即关断加热片（异步）。"""
+        return self.set_heat_async(0)
+
+    def _heat_loop(self) -> None:
+        """后台线程：变更立即下发；占空比 >0 时每 HEAT_HEARTBEAT_S 重发一次。
+
+        固件超过 heat_timeout_ms（默认 5000 ms）没收到 HEAT 会自动关断，
+        所以心跳必须持续跑（实验进行中也一样——加热片正是用来维持环境温度的）。
+        """
+        while not self._heat_stop.is_set():
+            with self._lock:
+                pct = self._heat_pct
+                now = time.perf_counter()
+                need = self._heat_dirty or (
+                    pct > 0 and now - self._heat_last_sent >= HEAT_HEARTBEAT_S)
+            if not need:
+                self._heat_wake.wait(0.1)
+                self._heat_wake.clear()
+                continue
+            if self.state != "ready" or self._ser is None:
+                self._heat_wake.wait(0.2)
+                self._heat_wake.clear()
+                continue
+            try:
+                with self._io_lock:
+                    if (self._heat_stop.is_set() or self.state != "ready"
+                            or self._ser is None):
+                        continue
+                    with self._lock:
+                        pct = self._heat_pct
+                        self._heat_dirty = False
+                    if pct > 0:
+                        self._write(f"HEAT {pct}")
+                    else:
+                        self._write("HEATOFF")
+                    r = self._wait_for({"OK", "ERR"}, 1.2)
+                    if r is None:
+                        raise TriggerError("HEAT 无回复")
+                    if r.kind == "ERR":
+                        raise TriggerError(f"板子拒绝加热命令：{r.raw}")
+                    with self._lock:
+                        self._heat_applied = r.get_int("heat", pct)
+                        self._heat_last_sent = time.perf_counter()
+                        self.heat_error = ""
+            except Exception as exc:                              # noqa: BLE001
+                with self._lock:
+                    self.heat_error = (str(exc) if isinstance(exc, TriggerError)
+                                       else f"{type(exc).__name__}: {exc}")
+                self._heat_wake.wait(0.3)
+                self._heat_wake.clear()
 
     def submit_retract(self) -> None:
         """让挡片回到挡光位（弹簧回位，本身就是断电态）。"""

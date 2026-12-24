@@ -225,6 +225,7 @@ def main() -> int:
     check(win.btn_exp_stop.isEnabled(), "开火后可以结束实验")
 
     print("\n[4] 检查零点前基线确实存在")
+    pump(app, 0.3)     # 单脉冲收齐即结束（不再空等 2.5 s），让数据再灌一点到零点之后
     tt = (win.store.t_perf_all - zero_perf) / 1e9
     check(float(tt[0]) < -0.3, "数据起点在零点之前（开火前基线）",
           f"{tt[0]:.3f} s")

@@ -15,7 +15,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
-    QSizePolicy, QSpinBox, QStatusBar, QVBoxLayout, QWidget,
+    QSizePolicy, QSlider, QSpinBox, QStatusBar, QVBoxLayout, QWidget,
 )
 
 from .acquisition import AcquisitionConfig, AcquisitionController
@@ -75,6 +75,8 @@ class MainWindow(QMainWindow):
         #: idle → arming（等预采集）→ firing（已开火，等回报）
         #: → waiting（按固定间隔等下一炮）→ firing … → running
         self._exp_phase = "idle"
+        #: 实验开始后锁定加热片占空比（不能在实验中途改变热边界条件）
+        self._heat_locked = False
         self._arm_deadline = 0.0          # perf_counter 时刻，到点开火
         #: waiting 阶段：下一炮的时刻（perf_counter 秒）
         self._next_fire_at = 0.0
@@ -94,6 +96,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect()
+        self._render_heat()          # 初始：未连接 → 加热控件禁用
 
         # 界面刷新：16 ms 恰好是一个 Windows 系统定时器粒度（15.6 ms），
         # 实测能跑满 62 Hz；其他间隔会被向上量化（66 ms -> 78.7 ms = 12.7 Hz），
@@ -324,7 +327,10 @@ class MainWindow(QMainWindow):
         f = QFormLayout(gb_cfg)
 
         self.sp_ambient = _dspin(0.0, 1000.0, 300.0, 1.0, " K")
-        self.sp_ambient.setToolTip("环境温度，默认 300 K。")
+        self.sp_ambient.setToolTip(
+            "样品所处的环境温度（K），默认 300 K。\n"
+            "加热片会把样品加热到高于室温，程序无法自动判定实际环境温度，\n"
+            "请在温度稳定后手动填入这里的读数。")
         f.addRow("环境温度", self.sp_ambient)
 
         self.sp_power = _dspin(0.0, 10000.0, 10.0, 0.5, " W")
@@ -426,6 +432,40 @@ class MainWindow(QMainWindow):
         self.lbl_trig.setWordWrap(True)
         f_trig.addRow(self.lbl_trig)
         pl.addWidget(gb_trig)
+
+        # 加热片：同一块 UNO 的 D9 PWM → MOSFET → 圆形加热片，用来改变环境温度。
+        # 开始实验后占空比锁定，不能在中途改变热边界条件。
+        gb_heat = QGroupBox("加热片（温控）")
+        f_heat = QFormLayout(gb_heat)
+        self.heat_pct = QSlider(Qt.Orientation.Horizontal)
+        self.heat_pct.setRange(0, 100)
+        self.heat_pct.setTickInterval(10)
+        self.heat_pct.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.heat_spin = QSpinBox()
+        self.heat_spin.setRange(0, 100)
+        self.heat_spin.setSuffix(" %")
+        self.heat_pct.valueChanged.connect(self.heat_spin.setValue)
+        self.heat_spin.valueChanged.connect(self.heat_pct.setValue)
+        row_h = QHBoxLayout()
+        row_h.addWidget(self.heat_pct, 1)
+        row_h.addWidget(self.heat_spin)
+        f_heat.addRow("占空比", _wrap(row_h))
+        self.btn_heat_apply = QPushButton("设定功率")
+        self.btn_heat_apply.setToolTip(
+            "把占空比写入 UNO（D9 PWM）。需要先「连接电磁铁」（同一块板）。\n"
+            "占空比 >0 时后台每秒重发一次心跳，固件 5 s 收不到会自动关断。")
+        self.btn_heat_off = QPushButton("立即关断")
+        self.btn_heat_off.setStyleSheet(
+            "QPushButton{background:#c0392b;color:white;font-weight:600;}"
+            "QPushButton:disabled{background:#e0b4ae;}")
+        row_hb = QHBoxLayout()
+        row_hb.addWidget(self.btn_heat_apply)
+        row_hb.addWidget(self.btn_heat_off)
+        f_heat.addRow(_wrap(row_hb))
+        self.lbl_heat = QLabel("未连接")
+        self.lbl_heat.setWordWrap(True)
+        f_heat.addRow(self.lbl_heat)
+        pl.addWidget(gb_heat)
 
         pl.addStretch(1)
         return panel
@@ -548,6 +588,76 @@ class MainWindow(QMainWindow):
         # 只有"真正在连"的时候才禁用按钮；其余任何状态都必须可点，
         # 否则一次超时就把用户锁死在这个界面上。
         self.btn_trig_connect.setEnabled(state != "connecting")
+        self._render_heat()
+
+    # ---------------- 加热片 ----------------
+    def _heat_can_edit(self) -> bool:
+        st = self.trig.snapshot()
+        return st["state"] == "ready" and not self._heat_locked
+
+    def _render_heat(self) -> None:
+        st = self.trig.snapshot()
+        ready = st["state"] == "ready"
+        editable = ready and not self._heat_locked
+        self.heat_pct.setEnabled(editable)
+        self.heat_spin.setEnabled(editable)
+        self.btn_heat_apply.setEnabled(editable)
+        self.btn_heat_off.setEnabled(editable)
+        err = st.get("heat_error") or ""
+        if not ready:
+            if self._heat_locked:
+                self.lbl_heat.setText("加热已锁定（实验进行中）")
+                self.lbl_heat.setStyleSheet("color:#b8860b;font-weight:600;")
+            else:
+                self.lbl_heat.setText("未连接（先连接电磁铁，同一块 UNO）")
+                self.lbl_heat.setStyleSheet("color:#666;")
+            return
+        if self._heat_locked:
+            self.lbl_heat.setText(
+                f"已锁定：{st['heat_applied']} %（实验结束后解锁）")
+            self.lbl_heat.setStyleSheet("color:#b8860b;font-weight:600;")
+        elif err:
+            self.lbl_heat.setText("⚠ " + err)
+            self.lbl_heat.setStyleSheet("color:#c0392b;font-weight:600;")
+        elif st["heat_applied"] > 0:
+            self.lbl_heat.setText(
+                f"加热中：{st['heat_applied']} %（D9 PWM，心跳保持）")
+            self.lbl_heat.setStyleSheet("color:#1a7f37;font-weight:600;")
+        else:
+            self.lbl_heat.setText("已连接，未加热（0 %）")
+            self.lbl_heat.setStyleSheet("color:#666;")
+
+    def _on_heat_apply(self) -> None:
+        if self._heat_locked:
+            self.statusBar().showMessage("实验进行中，加热占空比已锁定")
+            return
+        if self.trig.state != "ready":
+            QMessageBox.warning(
+                self, "未连接",
+                "加热片与电磁铁在同一块 UNO 上，请先点「连接电磁铁」。")
+            return
+        pct = int(self.heat_spin.value())
+        if not self.trig.set_heat_async(pct):
+            self.statusBar().showMessage("加热命令未能提交（链路未就绪）")
+            return
+        self.statusBar().showMessage(
+            f"已提交加热占空比 {pct} %" + ("（保持心跳）" if pct > 0 else ""))
+        self._render_heat()
+
+    def _on_heat_off(self) -> None:
+        if self._heat_locked:
+            self.statusBar().showMessage("实验进行中，加热占空比已锁定")
+            return
+        if self.trig.state != "ready":
+            return
+        self.trig.heat_off_async()
+        self.heat_pct.setValue(0)
+        self.statusBar().showMessage("已提交关断加热片")
+        self._render_heat()
+
+    def _set_heat_locked(self, locked: bool) -> None:
+        self._heat_locked = bool(locked)
+        self._render_heat()
 
     # ---------------- 信号 ----------------
     def _connect(self) -> None:
@@ -578,6 +688,10 @@ class MainWindow(QMainWindow):
         # 激光触发
         self.btn_trig_scan.clicked.connect(self._on_rescan)
         self.btn_trig_connect.clicked.connect(self._on_trig_connect)
+
+        # 加热片
+        self.btn_heat_apply.clicked.connect(self._on_heat_apply)
+        self.btn_heat_off.clicked.connect(self._on_heat_off)
 
         self.acq.block_ready.connect(self._on_block)
         self.acq.opened.connect(self._on_opened)
@@ -915,6 +1029,7 @@ class MainWindow(QMainWindow):
         self.btn_exp_start.setEnabled(False)
         self.btn_exp_stop.setEnabled(False)      # 开火前不能结束
         self.btn_start.setEnabled(False)
+        self._set_heat_locked(True)              # 实验开始后不能改占空比
         self.lbl_exp_state.setText("正在建立基线 …")
         self.lbl_exp_state.setStyleSheet("color:#b8860b;font-weight:600;")
         self.statusBar().showMessage("正在建立基线，随后自动施加激光脉冲 …")
@@ -1191,6 +1306,7 @@ class MainWindow(QMainWindow):
     def _reset_experiment_ui(self) -> None:
         self._arm_timer.stop()
         self._exp_phase = "idle"
+        self._set_heat_locked(False)             # 实验结束/中止后解锁占空比
         self.btn_exp_start.setEnabled(True)
         self.btn_exp_stop.setEnabled(False)
         self.btn_start.setEnabled(True)
@@ -1286,7 +1402,8 @@ class MainWindow(QMainWindow):
         # 界面就永远停在「正在打开 COM9 …」（实测必现）。
         st = self.trig.snapshot()
         sig = (st["state"], st["busy"], round(float(st["rtt_ms"]), 3),
-               st["port"], st["message"])
+               st["port"], st["message"], st["heat_pct"],
+               st["heat_applied"], st["heat_error"], self._heat_locked)
         if sig != self._trig_shown:
             self._trig_shown = sig
             self._render_trigger()
@@ -1384,6 +1501,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:                                  # noqa: N802
         self.acq.stop()
+        # 退出时主动关加热片并让挡片回位（不等固件 5 s 心跳超时兜底）
+        try:
+            self.trig.close()
+        except Exception:                                                 # noqa: BLE001
+            pass
         super().closeEvent(event)
 
 
