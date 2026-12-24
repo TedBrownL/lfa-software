@@ -226,9 +226,13 @@ def _average(pulses: list[PulseSegment], single: ExperimentConfig,
     * 取最大值后，平均曲线覆盖完整时间范围；再对平均曲线重新做单脉冲
       的峰值定位与 4:1 截取，平均页的展示窗口由平均曲线自己的峰决定。
 
-    逐点平均时按每条曲线自己的窗口 [wlo, whi] 计入：在 [起点, min(终点)]
-    内所有炮都参与（分母 = 炮数），往右越过某个终点后该炮不再计入，分母
-    相应减小；不会把某条曲线窗口之外的原始片段尾巴算进去。
+    逐点平均时所有炮都按**统一的窗口 [lo, hi]** 计入（hi 取各炮窗口右端
+    的最大值）：每条曲线在自己的完整片段上插值，只要该段数据覆盖到，分母
+    就恒为炮数。旧做法越过某条曲线自己的 B′ 后就把该炮剔除，分母从炮数
+    一路降到 1~2，尾部只剩下少数几炮的原始噪声，平均峰被噪声推到平台末尾
+    （实测 10 炮、50 炮都把峰定到尾部），4:1 的 B′ 随之超出数据范围而被
+    误判为「过早结束」。统一窗口后各时间点噪声水平一致，平均峰稳定落在
+    各炮峰的中位附近。
     """
     usable = [p for p in pulses if p.t.size > 10]
     if len(usable) < 2:
@@ -245,6 +249,10 @@ def _average(pulses: list[PulseSegment], single: ExperimentConfig,
     # 不会被某条缺数据的曲线拉偏。右端取各窗口右端的最大值，见文档字符串。
     lo = max(w[0] for w in wins)
     hi = max(w[1] for w in wins)
+    # 统一窗口要保证每炮在该区间内都有数据（分母恒为炮数），所以把端点
+    # 收到所有段都实际覆盖的范围。
+    lo = max(lo, max(float(p.t[0]) for p in usable))
+    hi = min(hi, min(float(p.t[-1]) for p in usable))
     if hi - lo < 1e-3:
         return None
 
@@ -257,8 +265,10 @@ def _average(pulses: list[PulseSegment], single: ExperimentConfig,
 
     acc = np.zeros_like(grid)
     count = np.zeros_like(grid)
-    for p, (wlo, whi) in zip(usable, wins):
-        m = (grid >= wlo) & (grid <= whi)
+    for p in usable:
+        # 统一窗口 [lo, hi]：不按各炮自己的 B′ 截断，用完整片段插值，
+        # 分母保持为炮数，避免尾部只剩少数几炮、噪声被放大。
+        m = (grid >= p.t[0]) & (grid <= p.t[-1])
         if not m.any():
             continue
         acc[m] += np.interp(grid[m], p.t, p.temp)

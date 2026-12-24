@@ -23,8 +23,8 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSlider,
-    QVBoxLayout, QWidget,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QSlider, QVBoxLayout, QWidget,
 )
 
 from . import experiment as ex
@@ -239,7 +239,6 @@ class ResultWindow(QMainWindow):
         root.setContentsMargins(8, 8, 8, 8)
 
         panel = QWidget()
-        panel.setFixedWidth(290)
         panel.setMinimumWidth(250)
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(0, 0, 0, 0)
@@ -255,7 +254,7 @@ class ResultWindow(QMainWindow):
                 "多脉冲 = 重复单脉冲。\n"
                 "全窗口：整段曲线（含回温等待），只展示不计算 α/k；\n"
                 "脉冲 n：第 n 炮按单脉冲逻辑截取并计算；\n"
-                "平均单峰：各炮按零点对齐后逐点平均，窗口取各炮右端最大值，"
+                "平均单峰：各炮按零点对齐后逐点平均，统一窗口取各炮右端最大值，"
                 "再按平均曲线自身的峰截取；\n"
                 "叠加：平均单峰为不透明主曲线，全部单脉冲以低透明度叠在底层。")
             f_page.addRow(self.cb_page)
@@ -327,7 +326,16 @@ class ResultWindow(QMainWindow):
         self.btn_close = QPushButton("关闭")
         pl.addWidget(self.btn_close)
 
-        root.addWidget(panel)
+        # 左栏内容较多（配置、热物性诊断、导出提示），窗口较矮时会被截断，
+        # 所以放进滚动区，允许上下滑动查看完整文字。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(300)
+        scroll.setWidget(panel)
+        root.addWidget(scroll)
 
         # 曲线
         pg.setConfigOptions(antialias=False, background="w", foreground="k")

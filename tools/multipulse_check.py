@@ -418,7 +418,9 @@ if _avg7 is not None and _avg7.res.ok:
           "平均页展示窗口覆盖峰并落在平均数据范围内",
           f"window=[{_wl:.3f},{_wh:.3f}], peak={_ap:.3f}")
 
-# 分母随有效炮数变化：两炮窗口右端不同，越过后只由覆盖到的炮参与平均。
+# 统一窗口：所有炮在 [lo, hi] 内都参与平均，分母恒为炮数。
+# 旧做法越过短窗口后剔除该炮，分母从 2 降到 1，尾部噪声被放大，
+# 平均峰被推到尾部、4:1 的 B′ 超出数据范围（多脉冲误报「过早结束」）。
 _tw = np.arange(-0.2, 1.0, 0.001)
 _r1 = ex.AnalysisResult(ok=True, t_b=1.0, window=(-0.2, 0.5))
 _r2 = ex.AnalysisResult(ok=True, t_b=1.0, window=(-0.2, 1.0))
@@ -434,9 +436,10 @@ if _a2 is not None:
     _right = float(np.interp(0.8, _a2.t, _a2.temp))
     check(abs(_left - 2.0) < 1e-6, "公共段内分母为 2（两炮都在）",
           f"{_left:.4f}")
-    check(abs(_right - 3.0) < 1e-6, "越过短窗口后分母为 1（仅覆盖到的炮）",
+    check(abs(_right - 2.0) < 1e-6, "越过短窗口后分母仍为 2（统一窗口）",
           f"{_right:.4f}")
-    check(abs(float(_a2.t[-1]) - 1.0) < 1e-6, "右端取较长窗口的终点",
+    check(abs(float(_a2.t[-1]) - 0.999) < 1e-3,
+          "右端取各炮窗口右端的最大值（受段数据端点约束到 0.999）",
           f"{_a2.t[-1]:.4f}")
 
 print()
