@@ -188,3 +188,43 @@ $PY tools/watchdog_busy_test.py COM9 20   # 真机并行，确认不干扰业务
 且返回码为 0 但输出"拒绝访问"。所以不能只看返回码。
 "端口已 error 31 时能否救回来"尚未验证，故看门狗里**没有**自动调用它。
 等真机确认有效后再接上，避免依赖没证据的手段。
+
+## 加热片 PWM 通道（固件 v1.1 起）
+
+同一条串口上新增了一路加热片控制，引脚 **D9**（UNO 的 Timer1 PWM，约 490 Hz）：
+
+```
+UNO D9  --→  MOSFET 模块 IN（高电平导通）
+MOSFET 负载端  --→  圆形加热片（12 V 电源）
+```
+
+12 V 电源负极与 UNO GND 共地（只共地，功率不从 UNO 取）。
+
+| 命令 | 回复 | 说明 |
+|---|---|---|
+| `HEAT <0..100>` | `OK heat=<pct> pwm=<0..255>` | 设置占空比（百分比能自动换算到 8 位 PWM），并刷新心跳 |
+| `HEATOFF` | `OK heat=0 pwm=0` | 立即关断 |
+| `CFG HEATTIMEOUT <ms>` | `OK heat_timeout_ms=` | 改心跳超时（500..60000 ms，默认 5000） |
+
+**心跳安全**：固件超过 `heat_timeout_ms` 没有收到新的 `HEAT` 会自动关断，
+并主动打印 `HEATOFF TIMEOUT`。上位机在线时必须周期重发 `HEAT`（heater_gui 每 1 s 一次）；
+上位机崩溃或 USB 断开时，板子自己会在超时后停下加热。
+
+`ID` / `STATE` 新增 `heat=`, `heat_pwm=`, `heat_timeout_ms=`, `heat_pin=9` 字段；
+原有 `PULL` / `TRAIN` / `ARM` 等电磁铁命令与回复字段保持不变。
+
+### 独立加热片小软件
+
+```bash
+PY=D:/MINICONDA/envs/casimir/python.exe
+$PY -m heater.heater_gui          # 界面：选串口、连接、滑条设占空比、立即关断
+$PY heater/heater_gui.py          # 等价写法
+```
+
+环节：`heater/heater_link.py`（串口协议与线程安全封装）+ `heater/heater_gui.py`（PySide6 界面）。
+离线验证：`tools/heater_sim_check.py`（16 项全通过）。
+
+### 已知坑（v1.1 修复）
+
+旧固件 `CFG` 分支从已被切空的 `arg1` 读值，导致 `CFG POLARITY/MAXON/DEFAULT`
+的值恒为空；v1.1 已改用 `arg2`，`CFG HEATTIMEOUT 1000` 真机验证通过。

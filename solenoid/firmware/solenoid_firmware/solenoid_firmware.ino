@@ -22,11 +22,26 @@
 
 // ------------------------------- 硬件配置 ---------------------------------
 
-const uint8_t PIN_RELAY = 7;    // 继电器 IN
-const uint8_t PIN_LED   = 13;   // 板载 LED，跟随电磁铁状态，方便肉眼确认
+const uint8_t PIN_RELAY  = 7;   // 继电器 IN（激光挡片电磁铁）
+const uint8_t PIN_HEATER = 9;   // MOSFET 模块 IN（加热片 PWM，Timer1 约 490 Hz）
+const uint8_t PIN_LED    = 13;  // 板载 LED，跟随电磁铁状态，方便肉眼确认
 
 const uint8_t FW_MAJOR = 1;
-const uint8_t FW_MINOR = 0;
+const uint8_t FW_MINOR = 1;
+
+// 加热片 PWM 占空比（0..255）。高电平导通：占空比越大，加热功率越高。
+// 上电先钉死到 0，避免复位瞬间加热片意外通电。
+uint8_t heatPct = 0;            // 百分比 0..100（对外显示用）
+uint8_t heatPwm = 0;            // 内部 PWM 值 0..255
+unsigned long heatLastUs = 0;   // 最近一次收到 HEAT 命令的板载时刻
+
+// 加热心跳超时（ms）：超过这个时间没收到 HEAT/HEATOFF 命令就自动把加热
+// 关掉。防止上位机崩溃、串口断线或 USB 被拔掉后加热片无人看管一直烧。
+// 上位机需要周期性重发 HEAT（heater_demo.py 每 1 s 一次），用 CFG
+// HEATTIMEOUT 可以改这个上限。
+unsigned long heatTimeoutMs = 5000;
+const unsigned long HEAT_TIMEOUT_MIN_MS = 500;
+const unsigned long HEAT_TIMEOUT_MAX_MS = 60000;
 
 // 继电器有效电平。true = 低电平吸合（多数蓝色继电器模块是这种）。
 // 烧写后也可用 CFG POLARITY 改，无需重新编译。
@@ -80,6 +95,27 @@ void drive(bool on) {
   }
   digitalWrite(PIN_LED, on ? HIGH : LOW);
   relayOn = on;
+}
+
+// 设置加热片 PWM 占空比（0..100 %）。
+// 不做软启动：MOSFET 栅极由单片机直接驱动，负载是电阻式加热片，
+// 上电冲击很小；真正需要防的是"上位机失联后一直烧"，由心跳超时兜底。
+void applyHeat(uint8_t pct) {
+  if (pct > 100) pct = 100;
+  heatPct = pct;
+  heatPwm = (uint8_t)((pct * 255UL + 50UL) / 100UL);
+  analogWrite(PIN_HEATER, heatPwm);
+}
+
+void heatOff(const __FlashStringHelper *reason) {
+  bool wasOn = heatPct > 0;
+  applyHeat(0);
+  if (wasOn) {
+    Serial.print(F("HEATOFF "));
+    Serial.print(reason);
+    Serial.print(F(" t_us="));
+    Serial.println(micros());
+  }
 }
 
 // 立即断电，并终止所有正在进行的动作
@@ -174,6 +210,13 @@ void service() {
   if (relayOn && (now - tDriveUs) >= maxOnMs * 1000UL) {
     abortAll(F("TIMEOUT"));
   }
+
+  // 加热心跳超时：上位机超过 heatTimeoutMs 没发 HEAT/HEATOFF 就自动关。
+  // 这是一道兜底，不是正常控制路径——正常路径是上位机主动发 HEATOFF
+  // 或 HEAT 0。用无符号减法比较，micros() 回绕也不会误判。
+  if (heatPct > 0 && (now - heatLastUs) >= heatTimeoutMs * 1000UL) {
+    heatOff(F("TIMEOUT"));
+  }
 }
 
 // ------------------------------- 串口解析 ---------------------------------
@@ -196,6 +239,12 @@ void replyState() {
   Serial.print(maxOnMs);
   Serial.print(F(" count="));
   Serial.print(pulseCount);
+  Serial.print(F(" heat="));
+  Serial.print(heatPct);
+  Serial.print(F(" heat_pwm="));
+  Serial.print(heatPwm);
+  Serial.print(F(" heat_timeout_ms="));
+  Serial.print(heatTimeoutMs);
   Serial.print(F(" t_us="));
   Serial.println(micros());
 }
@@ -210,7 +259,11 @@ void replyId() {
   Serial.print(F(" max_ms="));
   Serial.print(maxOnMs);
   Serial.print(F(" polarity="));
-  Serial.println(relayActiveLow ? F("ACTIVE_LOW") : F("ACTIVE_HIGH"));
+  Serial.print(relayActiveLow ? F("ACTIVE_LOW") : F("ACTIVE_HIGH"));
+  Serial.print(F(" heat_pin="));
+  Serial.print(PIN_HEATER);
+  Serial.print(F(" heat_timeout_ms="));
+  Serial.println(heatTimeoutMs);
 }
 
 // 把 "ms" 换算成 us，并做安全校验。返回 false 表示拒绝。
@@ -358,16 +411,50 @@ void handleLine(char *line) {
     Serial.println(micros());
     mode = M_ARMED;
 
+  } else if (strcmp(cmd, "HEAT") == 0) {
+    // HEAT <百分比 0..100>：设置加热片 PWM 占空比并刷新心跳。
+    // 也接受 HEAT 0 作为关断；HEATOFF 是显式关断的别名。
+    if (arg1 == NULL || *arg1 == '\0') {
+      Serial.println(F("ERR usage: HEAT <0..100>"));
+      return;
+    }
+    char *end = NULL;
+    long pct = strtol(arg1, &end, 10);
+    if (end == arg1 || pct < 0 || pct > 100) {
+      Serial.println(F("ERR heat 需在 0..100"));
+      return;
+    }
+    heatLastUs = micros();
+    applyHeat((uint8_t)pct);
+    Serial.print(F("OK heat="));
+    Serial.print(heatPct);
+    Serial.print(F(" pwm="));
+    Serial.print(heatPwm);
+    Serial.print(F(" t_us="));
+    Serial.println(micros());
+
+  } else if (strcmp(cmd, "HEATOFF") == 0) {
+    heatOff(F("CMD"));
+    Serial.print(F("OK heat="));
+    Serial.print(heatPct);
+    Serial.print(F(" pwm="));
+    Serial.print(heatPwm);
+    Serial.print(F(" t_us="));
+    Serial.println(micros());
+
   } else if (strcmp(cmd, "CFG") == 0) {
+    // 通用解析已把 "CFG <子命令> <值>" 切成 arg1=子命令、arg2=值，
+    // 这里不能再从 arg1 读值（旧写法导致 CFG 的值恒为空）。
     char sub[16]; uint8_t k = 0;
-    while (arg1 && *arg1 && *arg1 != ' ' && k < sizeof(sub) - 1) sub[k++] = (char)toupper((unsigned char)*arg1++);
+    const char *p1 = arg1;
+    while (p1 && *p1 && *p1 != ' ' && k < sizeof(sub) - 1) sub[k++] = (char)toupper((unsigned char)*p1++);
     sub[k] = '\0';
-    while (arg1 && *arg1 == ' ') arg1++;
+    char *val = arg2 ? arg2 : arg1;
 
     if (strcmp(sub, "POLARITY") == 0) {
-      if (arg1 && (strcmp(arg1, "ACTIVE_LOW") == 0 || strcmp(arg1, "LOW") == 0)) {
+      if (val && (strcmp(val, "ACTIVE_LOW") == 0 || strcmp(val, "LOW") == 0)) {
         relayActiveLow = true;
-      } else if (arg1 && (strcmp(arg1, "ACTIVE_HIGH") == 0 || strcmp(arg1, "HIGH") == 0)) {
+      } else if (val && (strcmp(val, "ACTIVE_HIGH") == 0 || strcmp(val, "HIGH") == 0)) {
         relayActiveLow = false;
       } else {
         Serial.println(F("ERR usage: CFG POLARITY ACTIVE_LOW|ACTIVE_HIGH"));
@@ -378,7 +465,7 @@ void handleLine(char *line) {
       Serial.println(relayActiveLow ? F("ACTIVE_LOW") : F("ACTIVE_HIGH"));
 
     } else if (strcmp(sub, "MAXON") == 0) {
-      unsigned long v = arg1 ? strtoul(arg1, NULL, 10) : 0;
+      unsigned long v = val ? strtoul(val, NULL, 10) : 0;
       if (v < 10 || v > MAX_ON_HARD_MS) {
         Serial.print(F("ERR maxon 需在 10.."));
         Serial.println(MAX_ON_HARD_MS);
@@ -389,11 +476,24 @@ void handleLine(char *line) {
       Serial.println(maxOnMs);
 
     } else if (strcmp(sub, "DEFAULT") == 0) {
-      unsigned long v = arg1 ? strtoul(arg1, NULL, 10) : 0;
+      unsigned long v = val ? strtoul(val, NULL, 10) : 0;
       if (v < 1 || v > maxOnMs) { Serial.println(F("ERR default 超出 1..max_ms")); return; }
       defaultOnMs = v;
       Serial.print(F("OK default_ms="));
       Serial.println(defaultOnMs);
+
+    } else if (strcmp(sub, "HEATTIMEOUT") == 0) {
+      unsigned long v = val ? strtoul(val, NULL, 10) : 0;
+      if (v < HEAT_TIMEOUT_MIN_MS || v > HEAT_TIMEOUT_MAX_MS) {
+        Serial.print(F("ERR heattimeout 需在 "));
+        Serial.print(HEAT_TIMEOUT_MIN_MS);
+        Serial.print(F(".."));
+        Serial.println(HEAT_TIMEOUT_MAX_MS);
+        return;
+      }
+      heatTimeoutMs = v;
+      Serial.print(F("OK heat_timeout_ms="));
+      Serial.println(heatTimeoutMs);
 
     } else {
       Serial.println(F("ERR usage: CFG POLARITY|MAXON|DEFAULT ..."));
@@ -414,6 +514,13 @@ void setup() {
   pinMode(PIN_LED, OUTPUT);
   digitalWrite(PIN_LED, LOW);
 
+  // 加热片同样先钉到 0：复位/烧写瞬间 MOSFET 关断，不让 D9 悬空乱跳
+  pinMode(PIN_HEATER, OUTPUT);
+  digitalWrite(PIN_HEATER, LOW);
+  heatPct = 0;
+  heatPwm = 0;
+  heatLastUs = micros();
+
   Serial.begin(115200);
   delay(120);   // CH340 打开串口后芯片会复位，等一下让上位机连上
 
@@ -426,6 +533,10 @@ void setup() {
   Serial.print(maxOnMs);
   Serial.print(F(" polarity="));
   Serial.print(relayActiveLow ? F("ACTIVE_LOW") : F("ACTIVE_HIGH"));
+  Serial.print(F(" heat_pin="));
+  Serial.print(PIN_HEATER);
+  Serial.print(F(" heat_timeout_ms="));
+  Serial.print(heatTimeoutMs);
   Serial.print(F(" t_us="));
   Serial.println(micros());
 }

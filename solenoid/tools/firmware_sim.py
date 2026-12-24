@@ -23,7 +23,7 @@ from __future__ import annotations
 import threading
 import time
 
-FW_MAJOR, FW_MINOR = 1, 0
+FW_MAJOR, FW_MINOR = 1, 1
 
 
 class FakeSerial:
@@ -57,6 +57,11 @@ class FakeSerial:
         self.train_on = 0
         self.train_off = 0
         self.arm_fire = 0.0
+        # 加热片 PWM 通道（D9，高电平导通）
+        self.heat_pct = 0
+        self.heat_pwm = 0
+        self.heat_timeout_ms = 5000
+        self.heat_last = time.perf_counter()
 
         # 用独立线程跑状态机，避免上层忘记 service()
         self._stop = threading.Event()
@@ -66,7 +71,8 @@ class FakeSerial:
         # 上电后固件会主动打 READY
         self._emit(
             f"\nREADY SOLENOID v{FW_MAJOR}.{FW_MINOR} max_ms={self.max_ms} "
-            f"polarity=ACTIVE_HIGH t_us={self._us():.0f}"
+            f"polarity=ACTIVE_HIGH heat_pin=9 heat_timeout_ms={self.heat_timeout_ms} "
+            f"t_us={self._us():.0f}"
         )
 
     # -- pyserial 接口 ----------------------------------------------------
@@ -159,6 +165,11 @@ class FakeSerial:
                 self._emit(f"ABORT TIMEOUT t_off_us={self._us():.0f}")
                 self.mode = "IDLE"
                 self.train_left = 0
+            # 加热心跳超时
+            if self.heat_pct > 0 and (now - self.heat_last) * 1000 >= self.heat_timeout_ms:
+                self.heat_pct = 0
+                self.heat_pwm = 0
+                self._emit(f"HEATOFF TIMEOUT t_us={self._us():.0f}")
             time.sleep(0.0002)
 
     def _parse_on(self, arg: str | None) -> int | None:
@@ -181,7 +192,8 @@ class FakeSerial:
             f"STATE relay={'ON' if self.relay_on else 'OFF'} mode={self.mode} "
             f"polarity={'ACTIVE_LOW' if self.active_low else 'ACTIVE_HIGH'} "
             f"default_ms={self.default_ms} max_ms={self.max_ms} "
-            f"count={self.count} t_us={self._us():.0f}"
+            f"count={self.count} heat={self.heat_pct} heat_pwm={self.heat_pwm} "
+            f"heat_timeout_ms={self.heat_timeout_ms} t_us={self._us():.0f}"
         )
 
     def _handle(self, line: str) -> None:
@@ -194,7 +206,8 @@ class FakeSerial:
         elif cmd == "ID":
             self._emit(
                 f"SOLENOID v{FW_MAJOR}.{FW_MINOR} pin=7 max_ms={self.max_ms} "
-                f"polarity={'ACTIVE_LOW' if self.active_low else 'ACTIVE_HIGH'}"
+                f"polarity={'ACTIVE_LOW' if self.active_low else 'ACTIVE_HIGH'} "
+                f"heat_pin=9 heat_timeout_ms={self.heat_timeout_ms}"
             )
         elif cmd == "STATE":
             self._emit(self._state())
@@ -269,6 +282,29 @@ class FakeSerial:
                 f"ARMED delay_ms={delay_ms} on_ms={on_ms} t_us={self._us():.0f}"
             )
             self.mode = "ARMED"
+        elif cmd == "HEAT":
+            if not args:
+                self._emit("ERR usage: HEAT <0..100>")
+                return
+            try:
+                pct = int(args[0])
+            except ValueError:
+                self._emit("ERR heat 需在 0..100")
+                return
+            if not 0 <= pct <= 100:
+                self._emit("ERR heat 需在 0..100")
+                return
+            self.heat_last = time.perf_counter()
+            self.heat_pct = pct
+            self.heat_pwm = (pct * 255 + 50) // 100
+            self._emit(f"OK heat={self.heat_pct} pwm={self.heat_pwm} t_us={self._us():.0f}")
+        elif cmd == "HEATOFF":
+            was = self.heat_pct > 0
+            self.heat_pct = 0
+            self.heat_pwm = 0
+            if was:
+                self._emit(f"HEATOFF CMD t_us={self._us():.0f}")
+            self._emit(f"OK heat={self.heat_pct} pwm={self.heat_pwm} t_us={self._us():.0f}")
         elif cmd == "CFG":
             sub = args[0].upper() if args else ""
             val = args[1] if len(args) > 1 else ""
@@ -303,6 +339,16 @@ class FakeSerial:
                     return
                 self.default_ms = v
                 self._emit(f"OK default_ms={self.default_ms}")
+            elif sub == "HEATTIMEOUT":
+                try:
+                    v = int(val)
+                except ValueError:
+                    v = 0
+                if not 500 <= v <= 60000:
+                    self._emit("ERR heattimeout 需在 500..60000")
+                    return
+                self.heat_timeout_ms = v
+                self._emit(f"OK heat_timeout_ms={self.heat_timeout_ms}")
             else:
                 self._emit("ERR usage: CFG POLARITY|MAXON|DEFAULT ...")
         else:

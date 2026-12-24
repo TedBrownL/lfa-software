@@ -56,7 +56,8 @@ def main() -> int:
     sol = Solenoid("TEST")
     sol.open()
     fw = sol.handshake()
-    check("握手成功", fw == "1.0", f"固件={fw}")
+    check("握手成功", fw == f"{firmware_sim.FW_MAJOR}.{firmware_sim.FW_MINOR}",
+          f"固件={fw}")
     check("max_ms 正确读入", sol.max_ms == 3000, f"max_ms={sol.max_ms}")
     st = sol.state()
     check("STATE 可读", st is not None and st.fields.get("mode") == "IDLE",

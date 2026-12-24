@@ -72,7 +72,8 @@ def main() -> int:
     check(0.0 < sn["rtt_ms"] < 50.0, "RTT 合理", f"{sn['rtt_ms']:.2f} ms")
     check(abs(sn["offset_ms"]) < 1e6, "时钟偏差被算出",
           f"{sn['offset_ms']:.1f} ms")
-    check(sn["firmware"] == "1.0", "固件版本", sn["firmware"])
+    check(sn["firmware"] == f"{firmware_sim.FW_MAJOR}.{firmware_sim.FW_MINOR}",
+          "固件版本", sn["firmware"])
     check(link.max_ms == 3000, "读到脉宽上限", str(link.max_ms))
 
     print("\n[2] 单脉冲：零点来自板载时间戳")
