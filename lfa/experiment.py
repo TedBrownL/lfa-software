@@ -1096,7 +1096,7 @@ def _thermal_markdown(th, unit: str = "C") -> list[str]:
     if th.fit.ok:
         out += [
             "",
-            "### 整条曲线校验",
+            "### 曲线拟合校验（4:1 窗口内）",
             "",
             f"- 拟合 α：{th.fit.alpha * 1e6:.3f} mm²/s",
             f"- RMSE：{th.fit.rmse:.4f} °C（占峰温升 {th.fit.rel_rmse * 100:.1f}%）",
@@ -1166,11 +1166,17 @@ def config_to_json(cfg: ExperimentConfig, res: AnalysisResult,
 
 
 def compute_thermal(cfg: ExperimentConfig, t: np.ndarray, temp_c: np.ndarray,
-                    peak: tuple[float, float] | None = None):
+                    peak: tuple[float, float] | None = None,
+                    window: tuple[float, float] | None = None):
     """按配置调用二维线源模型。异常时返回带原因的失败结果，不抛给界面。
 
     ``peak`` 传入时用它作为峰时刻与峰温升，保证左栏的 α 与界面上标的 M 点
     是同一个峰（见 :func:`lfa.theory.analyze_thermal` 的同名参数）。
+
+    ``window`` 是 4:1 展示窗口，拟合只用其中的数据（见
+    :func:`lfa.theory.fit_curve`）。界面与导出必须传它：单脉冲整段记录里
+    峰后还有数十秒回温尾段，尾段的基线漂移模型描述不了，会把拟合 α 与
+    残差一起带偏。不传时退回整条曲线（只用于没有窗口概念的合成数据校验）。
     """
     from . import theory
     try:
@@ -1184,7 +1190,8 @@ def compute_thermal(cfg: ExperimentConfig, t: np.ndarray, temp_c: np.ndarray,
             laser_power_w=cfg.laser_power_w,
             absorptivity=cfg.absorptivity,
             t_rise=cfg.shutter_rise_ms / 1000.0,
-            peak=peak)
+            peak=peak,
+            fit_window=window)
     except Exception as exc:                                      # noqa: BLE001
         r = theory.ThermalResult()
         r.reason = f"热物性计算异常：{exc}"

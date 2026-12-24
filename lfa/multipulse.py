@@ -137,7 +137,9 @@ def build(cfg: ExperimentConfig, t: np.ndarray, temp: np.ndarray,
           thermal_fn=None) -> MultiResult:
     """把整段记录拆成单脉冲，逐段分析，并给出平均单峰。
 
-    ``thermal_fn(cfg, t, temp)`` 用于算 α/k；为 None 时不算（UI 可以按页懒算）。
+    ``thermal_fn(cfg, t, temp, peak, window)`` 用于算 α/k；为 None 时不算
+    （UI 可以按页懒算）。``window`` 是本段自己的 4:1 展示窗口：拟合只用
+    窗口内数据，不把峰后的回温尾段喂进去（见 :func:`lfa.theory.fit_curve`）。
     """
     t = np.asarray(t, dtype=np.float64)
     temp = np.asarray(temp, dtype=np.float64)
@@ -181,7 +183,8 @@ def build(cfg: ExperimentConfig, t: np.ndarray, temp: np.ndarray,
         seg.res = analyze_single(seg.t, seg.temp, single)
         if thermal_fn is not None:
             seg.thermal = thermal_fn(single, seg.t, seg.temp,
-                                     _peak_arg(seg.res))
+                                     _peak_arg(seg.res),
+                                     seg.res.window)
         out.pulses.append(seg)
 
     if not out.pulses:
@@ -276,5 +279,6 @@ def _average(pulses: list[PulseSegment], single: ExperimentConfig,
     seg = PulseSegment(index=0, zero_s=0.0, t=grid, temp=avg_temp)
     seg.res = analyze_single(grid, avg_temp, single)
     if thermal_fn is not None:
-        seg.thermal = thermal_fn(single, grid, avg_temp, _peak_arg(seg.res))
+        seg.thermal = thermal_fn(single, grid, avg_temp, _peak_arg(seg.res),
+                                 seg.res.window)
     return seg

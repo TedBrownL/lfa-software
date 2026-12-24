@@ -51,7 +51,9 @@
 
 为什么必须做吻合度诊断
 ----------------------
-峰值点能对上，不代表模型描述了整条曲线——这正是实测数据里出现过的情况：
+峰值点能对上，不代表模型描述了整条曲线（拟合现在只取 4:1 窗口内的
+数据，见 :func:`fit_curve`；窗口外的回温尾段有基线漂移，不参与拟合）——
+这正是实测数据里出现过的情况：
 反算出的 α 落在不锈钢的典型值上（4.0 mm²/s），但把 α 代回模型后，
 曲线在上升段与衰减段都系统性偏离。**只有峰点是"对"的时候，α 与 k 都可以
 是巧合。** 因此本模块额外给出 ``fit_alpha/amp/t0``、RMSE 与峰时刻偏差，
@@ -311,12 +313,13 @@ def k_uncertainty(k: float, alpha: float, dalpha: float,
 
 
 # --------------------------------------------------------------------------
-# 拟合（整条曲线）
+# 拟合（曲线形状校验）
 # --------------------------------------------------------------------------
 
 @dataclass
 class CurveFit:
-    """整条曲线的拟合结果，用来判断"模型能不能描述这次测量"。"""
+    """曲线拟合结果（默认只用 4:1 窗口内的数据），用来判断
+    "模型能不能描述这次测量"。"""
 
     ok: bool = False
     reason: str = ""
@@ -332,6 +335,9 @@ class CurveFit:
     n_points: int = 0
     #: 拟合时固定使用的遮挡过渡时间（s），只作记录，不参与优化
     t_rise: float = 0.0
+    #: 拟合所用时间窗口 (lo, hi)；None 表示未限制（整条曲线）。
+    #: 记录了才能知道这个残差是在哪个区间上量的。
+    fit_window: tuple[float, float] | None = None
     #: 拟合得到的 k。由拟合出的 α 换算（k = α·ρ·c_p），
     #: 不再由幅度 amp 反推——amp 只用来画拟合曲线。
     k: float = 0.0
@@ -567,8 +573,18 @@ def locate_peak(t: np.ndarray, d: np.ndarray) -> tuple[float, float]:
 
 def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
               t0: float, baseline: float,
-              t_rise: float = 0.0) -> CurveFit:
-    """把整条（零点后的）曲线拟合成二维线源模型。
+              t_rise: float = 0.0,
+              window: tuple[float, float] | None = None) -> CurveFit:
+    """把曲线拟合成二维线源模型。
+
+    ``window=(lo, hi)`` 给定时，**只用该时间窗口内的数据**参与拟合（与峰时刻
+    定位），窗口外不参与。为什么默认要传 4:1 展示窗口：单脉冲的整段记录在
+    峰后还拖着数十秒的回温尾段（实测 90 s 间隔下第一炮 58 万点里 37.7% 的
+    参与拟合点落在 t>1.2 s），尾段里基线缓慢漂移（5 s 处仍高 0.23 °C，
+    40 s 处 0.06 °C），而模型头函数早已衰减到 0。把尾段喂进去会逼拟合把
+    A 调大（衰减变慢）：实测第一炮整段拟合 α=68 mm²/s、残差 11.1%，
+    只取 4:1 窗口拟合残差降到 2.6%（20 ms 平滑后）。为 None 时退回整条
+    曲线（合成数据回归、无窗口的旧调用）。
 
     拟合顺序有讲究：先用峰值点给出 A 的初值（解析反解），再放开 A、t₀、amp。
     直接给常数初值在 t_peak 跨度大的数据上容易落到局部极小。
@@ -579,7 +595,15 @@ def fit_curve(t: np.ndarray, y: np.ndarray, radius_m: float,
     把系统偏差吸收进参数里，诊断就失效了。
     """
     cf = CurveFit()
-    d = np.asarray(y, dtype=np.float64) - baseline
+    t = np.asarray(t, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    if window is not None:
+        lo, hi = float(window[0]), float(window[1])
+        keep = (t >= lo) & (t <= hi)
+        if int(keep.sum()) >= 200:
+            t, y = t[keep], y[keep]
+            cf.fit_window = (lo, hi)
+    d = y - baseline
     ok = (t > max(0.02, 0.2 * t0)) & (d > 0.02 * float(np.max(d)))
     if ok.sum() < 200:
         cf.reason = f"可用于拟合的点太少（{int(ok.sum())}）"
@@ -643,6 +667,7 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
                     laser_power_w: float = 0.0,
                     absorptivity: float = 1.0,
                     t_rise: float = 0.0,
+                    fit_window: tuple[float, float] | None = None,
                     rtol_r: float = 0.05,
                     rtol_abs: float = 0.10,
                     rtol_thick: float = 0.02,
@@ -830,8 +855,11 @@ def analyze_thermal(t: np.ndarray, y: np.ndarray,
     # 相对 α 的 10~20% 可忽略），不传进来。
     res.k_err = k_uncertainty(res.k_w_mk, res.alpha_m2_s, res.alpha_err)
 
-    # ---- 整条曲线的拟合：判断模型是否真的成立 ----
-    res.fit = fit_curve(t, y, radius_m, t0, res.baseline_c, t_rise)
+    # ---- 曲线拟合：判断模型是否真的成立 ----
+    # 拟合只用展示窗口（4:1）内的数据：单脉冲整段记录还拖着数十秒回温尾段，
+    # 尾段里的基线漂移模型描述不了，会把 A 撑大、残差抬高（见 fit_curve）。
+    res.fit = fit_curve(t, y, radius_m, t0, res.baseline_c, t_rise,
+                        window=fit_window)
     if res.fit.ok:
         # 拟合出的 α 同样按 k = α·ρ·c_p 换算。amp 只用于画拟合曲线，
         # 不再参与 k——它同样是"幅度"信息。
@@ -852,16 +880,18 @@ def _diagnose(res: ThermalResult) -> list[str]:
         notes.append(res.alpha_note)
     f = res.fit
     if not f.ok:
-        notes.append(f"整条曲线拟合未完成：{f.reason}")
+        notes.append(f"曲线拟合未完成：{f.reason}")
         notes.append("α 与 k 仅由峰点给出，未经曲线校验。")
     else:
+        scope = ("4:1 展示窗口内" if f.fit_window is not None
+                 else "整条曲线")
         notes.append(
-            f"曲线拟合：α={f.alpha * 1e6:.3f} mm²/s，"
+            f"曲线拟合（{scope}）：α={f.alpha * 1e6:.3f} mm²/s，"
             f"RMSE={f.rmse:.3f} °C（占峰温升 {f.rel_rmse * 100:.1f}%），"
             f"峰时刻 {f.t_peak_model:.2f} s vs 实测 {f.t_peak_data:.2f} s")
         if f.rel_rmse > FIT_RMSE_WARN:
             notes.append(
-                f"⚠ 模型对整条曲线的残差达 {f.rel_rmse * 100:.0f}%，"
+                f"⚠ 模型对 {scope} 的残差达 {f.rel_rmse * 100:.0f}%，"
                 "超过 " f"{FIT_RMSE_WARN * 100:.0f}%：这说明实际传热过程与"
                 "「二维无限平面 + 中心点源」的假设有系统性差别"
                 "（样品有限大、光斑有尺寸、存在散热与轴向导热）。"
@@ -881,8 +911,8 @@ def _diagnose(res: ThermalResult) -> list[str]:
             if d_a > 0.15:
                 notes.append(
                     f"峰点法与曲线法的 α 相差 {d_a * 100:.0f}%"
-                    "（峰点法只用一个点，曲线法用了整条曲线，两者不一致说明"
-                    "曲线本身不完全是这个模型的样子）。")
+                    "（峰点法只用一个点，曲线法用了整条曲线形状，两者不一致"
+                    "说明曲线本身不完全是这个模型的样子）。")
     # 同理：α 弃用时这些量都是 0，会写出"±0%""±0.00 mm²/s"。
     if res.alpha_ok and res.t_plateau[1] > res.t_plateau[0]:
         rel = res.alpha_plateau_err / max(res.alpha_m2_s, 1e-12)

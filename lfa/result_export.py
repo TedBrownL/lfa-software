@@ -462,7 +462,8 @@ def export_result(zip_path: str, cfg: ExperimentConfig, res: AnalysisResult,
             # 温升 = 绝对温度 − 基线（峰温升，不是峰温度）
             peak = (float(res.peaks[0].t),
                     float(res.peaks[0].temp_c) - float(res.baseline_c))
-        thermal = ex.compute_thermal(cfg, t_all, temp_all, peak)
+        thermal = ex.compute_thermal(cfg, t_all, temp_all, peak,
+                                     window=res.window)
 
     # 只把展示窗口内的数据画进图里；CSV 保留 A→B 全段
     if res.window is not None:
@@ -818,7 +819,7 @@ def _single_summary(res: AnalysisResult, thermal, usym: str) -> list[str]:
     else:
         out.append("- α 不可用（峰时刻贴近脉宽，反解发散），k 随之不可用")
     if thermal.fit.ok:
-        out.append(f"- 整条曲线拟合：α = {thermal.fit.alpha * 1e6:.3f} mm²/s，"
+        out.append(f"- 曲线拟合（4:1 窗口内）：α = {thermal.fit.alpha * 1e6:.3f} mm²/s，"
                    f"残差 {thermal.fit.rel_rmse * 100:.1f}%，"
                    f"{'可信' if thermal.trusted else '仅作量级参考'}")
     return out

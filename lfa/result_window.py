@@ -225,8 +225,11 @@ class ResultWindow(QMainWindow):
         传入 ``res`` 时用它识别出的峰作为峰时刻——这样左栏的 α 与图上标的
         M 点是同一个峰。不传则模型自己定位（会与 M 差到秒量级）。
         """
+        # 拟合只用 4:1 展示窗口内的数据：整段里峰后的回温尾段有基线漂移，
+        # 模型描述不了，会把拟合 α 与残差带偏（见 theory.fit_curve）。
+        win = res.window if res is not None else None
         return ex.compute_thermal(self.cfg, self.t_all, self.temp_all,
-                                  _peak_arg(res))
+                                  _peak_arg(res), window=win)
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
@@ -792,8 +795,8 @@ class ResultWindow(QMainWindow):
     def _fit_peak_x(self) -> float | None:
         """拟合曲线的峰时刻；没有可用拟合时为 None。
 
-        ``fit.t_peak_model`` 只对**第一个**脉冲有意义：它是整条曲线的模型峰，
-        多脉冲时模型只描述单脉冲，后面几个脉冲的峰不适用。
+        ``fit.t_peak_model`` 只对**第一个**脉冲有意义：它是 4:1 窗口内拟合
+        曲线的模型峰，多脉冲时模型只描述单脉冲，后面几个脉冲的峰不适用。
         """
         if self.thermal is None:
             return None
