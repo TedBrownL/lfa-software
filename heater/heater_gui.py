@@ -357,9 +357,6 @@ class HeaterWindow(QtWidgets.QMainWindow):
             self.lbl_state.setText(
                 f"当前：{st.get('heat_pct', 0)} %"
                 f"（PWM {st.get('heat_pwm', 0)}/255）")
-            if not self.sl.isSliderDown():
-                self.sl.setValue(int(st.get("heat_pct", 0)))
-                self.sp.setValue(int(st.get("heat_pct", 0)))
         else:
             self.lbl_conn.setText("未连接" + (
                 f"：{st.get('error')}" if st.get("error") else ""))
