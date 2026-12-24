@@ -110,9 +110,11 @@ class HeaterLink:
             self.heat_pin = int(f.get("heat_pin", self.heat_pin))
             self.heat_timeout_ms = int(f.get("heat_timeout_ms",
                                             self.heat_timeout_ms))
-            # 连接后先确保关断，避免上一次会话残留
+            # 连接后先确保关断，避免上一次会话残留。
+            # HEATOFF 会回两行（HEATOFF CMD 和 OK heat=0 …），必须等到 OK，
+            # 否则残留的 OK heat=0 会被下一次 set_heat 误读成 0%。
             self._write("HEATOFF")
-            self._wait_for({"OK", "HEATOFF"}, 1.5)
+            self._wait_for({"OK"}, 1.5)
             self.heat_pct = 0
         return self.firmware
 
@@ -122,7 +124,7 @@ class HeaterLink:
                 return
             try:
                 self._write("HEATOFF")
-                self._wait_for({"OK", "HEATOFF"}, 0.8)
+                self._wait_for({"OK"}, 0.8)
             except Exception:                                     # noqa: BLE001
                 pass
             self._close_locked()
@@ -231,7 +233,9 @@ class HeaterLink:
             if self._ser is None:
                 raise HeaterError("未连接")
             self._write("HEATOFF")
-            raw = self._wait_for({"OK", "HEATOFF"}, 1.5)
+            # 固件先回 HEATOFF CMD，再回 OK heat=0 …；必须等到 OK 才算结束，
+            # 否则这条 OK heat=0 留着会被下一次 set_heat 当成自己的回复。
+            raw = self._wait_for({"OK"}, 1.5)
             if raw is None:
                 raise HeaterError("HEATOFF 无回复")
             self.heat_pct = 0

@@ -63,6 +63,10 @@ def main() -> int:
     st = lk.off()
     check("关断后 pct=0 pwm=0", st.heat_pct == 0 and st.heat_pwm == 0,
           f"{st.heat_pct}/{st.heat_pwm}")
+    # 关断后立刻再设功率，不能被 HEATOFF 残留的第二行 OK heat=0 污染
+    st = lk.set_heat(40)
+    check("关断后设 40% 读数正确", st.heat_pct == 40 and st.heat_pwm == 102,
+          f"{st.heat_pct}/{st.heat_pwm}")
 
     print("[4] 心跳超时自动关断")
     lk.set_timeout(500)
