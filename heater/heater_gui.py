@@ -35,10 +35,10 @@ from PySide6 import QtCore, QtWidgets
 # 允许直接按脚本运行（python heater/heater_gui.py）时也能找到包
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from heater.heater_link import (HeaterError, HeaterLink,  # noqa: E402
-                                    list_ports)
+    from heater.heater_link import (CH340_VID, HeaterError,  # noqa: E402
+                                    HeaterLink, list_ports)
 else:
-    from .heater_link import HeaterError, HeaterLink, list_ports
+    from .heater_link import CH340_VID, HeaterError, HeaterLink, list_ports
 
 
 class HeaterWorker(QtCore.QThread):
@@ -304,14 +304,26 @@ class HeaterWindow(QtWidgets.QMainWindow):
 
     # -- 界面动作 ----------------------------------------------------------
     def _refresh_ports(self) -> None:
-        cur = self.cb_port.currentText()
+        cur = self.cb_port.currentData()
+        ports = list_ports()
         self.cb_port.clear()
-        for p in list_ports():
+        for p in ports:
             self.cb_port.addItem(f"{p.device} — {p.description}", p.device)
+        idx = -1
         if cur:
-            i = self.cb_port.findText(cur)
-            if i >= 0:
-                self.cb_port.setCurrentIndex(i)
+            idx = self.cb_port.findData(cur)
+        if idx < 0:
+            # 默认选 UNO 的 CH340 口，避免连到蓝牙或测温仪串口
+            for i, p in enumerate(ports):
+                desc = (p.description or "").upper()
+                if (getattr(p, "vid", None) == CH340_VID
+                        or "CH340" in desc):
+                    idx = i
+                    break
+        if idx < 0 and ports:
+            idx = 0
+        if idx >= 0:
+            self.cb_port.setCurrentIndex(idx)
 
     def _toggle_connect(self) -> None:
         if self._connected:
